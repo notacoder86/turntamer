@@ -1646,7 +1646,6 @@ export default function TurnTamer() {
     initFirebase().then(fb => {
       if (fb) {
         setFirebaseReady(true);
-        fb.authMod.getRedirectResult(fb.auth).catch(e => console.error("Redirect result error:", e));
         unsub = fb.authMod.onAuthStateChanged(fb.auth, (user) => {
           setAuthUser(user);
           setAuthLoading(false);
@@ -1662,7 +1661,7 @@ export default function TurnTamer() {
 
   const handleLogin = async () => {
     if (!_fb) return;
-    try { await _fb.authMod.signInWithRedirect(_fb.auth, _fb.provider); }
+    try { await _fb.authMod.signInWithPopup(_fb.auth, _fb.provider); }
     catch (e) { console.error("Login failed:", e); }
   };
   const handleLogout = async () => {
