@@ -1,4 +1,4 @@
-import TurnTamer from './turntamer0_2.jsx'
+import TurnTamer from './turntamer.jsx'
 export default function App() {
   return <TurnTamer />
 }

@@ -1,24 +1,63 @@
 import { useState, useRef, useCallback, useMemo, useEffect } from "react";
 
-// ── localStorage shim for window.storage ──
-// window.storage is a Claude-only API. This shim makes the same calls work
-// in any standard browser (Vercel, etc.) using localStorage instead.
-window.storage = {
-  get: (key) => {
-    const val = localStorage.getItem(key);
-    return Promise.resolve(val !== null ? { key, value: val } : null);
+// ── Firebase Config ──
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyATMnPi55kLtF8mngGxHiEVOKtWVCw6zSk",
+  authDomain: "turntamer.firebaseapp.com",
+  databaseURL: "https://turntamer-default-rtdb.firebaseio.com",
+  projectId: "turntamer",
+  storageBucket: "turntamer.firebasestorage.app",
+  messagingSenderId: "366869892535",
+  appId: "1:366869892535:web:e0c481cff48ec40b23ec32",
+};
+
+// Owner's Google account UID — set this after first login (check console log)
+const OWNER_UID = "YOUR_OWNER_UID";
+
+// ── Dual-mode storage: Firebase in production, window.storage in artifact sandbox ──
+let _fb = null; // lazily initialized Firebase references
+
+async function initFirebase() {
+  if (_fb) return _fb;
+  try {
+    const appMod = await import("firebase/app");
+    const authMod = await import("firebase/auth");
+    const dbMod = await import("firebase/database");
+    const app = appMod.initializeApp(FIREBASE_CONFIG);
+    const auth = authMod.getAuth(app);
+    const db = dbMod.getDatabase(app);
+    const provider = new authMod.GoogleAuthProvider();
+    _fb = { auth, db, provider, authMod, dbMod };
+    return _fb;
+  } catch (e) {
+    console.log("Firebase not available, using local storage fallback");
+    return null;
+  }
+}
+
+// Unified storage adapter — picks Firebase or window.storage automatically
+const appStorage = {
+  async get(key) {
+    if (_fb) {
+      try {
+        const { dbMod, db } = _fb;
+        const snapshot = await dbMod.get(dbMod.ref(db, `turntamer/${key}`));
+        if (snapshot.exists()) return { value: snapshot.val() };
+        return null;
+      } catch (e) { console.error("Firebase read error:", e); return null; }
+    }
+    if (typeof window !== "undefined" && window.storage) return window.storage.get(key);
+    return null;
   },
-  set: (key, value) => {
-    localStorage.setItem(key, value);
-    return Promise.resolve({ key, value });
-  },
-  delete: (key) => {
-    localStorage.removeItem(key);
-    return Promise.resolve({ key, deleted: true });
-  },
-  list: (prefix) => {
-    const keys = Object.keys(localStorage).filter(k => !prefix || k.startsWith(prefix));
-    return Promise.resolve({ keys });
+  async set(key, value) {
+    if (_fb) {
+      try {
+        await _fb.dbMod.set(_fb.dbMod.ref(_fb.db, `turntamer/${key}`), value);
+        return { key, value };
+      } catch (e) { console.error("Firebase write error:", e); return null; }
+    }
+    if (typeof window !== "undefined" && window.storage) return window.storage.set(key, value);
+    return null;
   },
 };
 
@@ -161,7 +200,7 @@ const INITIAL_RESOURCES = [
   { name: "Proline painting",    color: "#81B7FD", text: "#000", workDays: [1,2,3,4], schedMode: "none", holidays: [], defaultTaskName: "Paint" },
   { name: "Flexible",            color: "#CCCCCC", text: "#000", workDays: [1,2,3,4,5], schedMode: "none", holidays: [], defaultTaskName: "Flex day" },
   { name: "Merry Maids",         color: "#F0C75E", text: "#000", workDays: [1,2,3,4,5], schedMode: "none", holidays: [], defaultTaskName: "Clean" },
-  { name: "TPM cleaning",        color: "#D9A0CA", text: "#000", workDays: [1,2,3,4,5], schedMode: "none", holidays: [], defaultTaskName: "Follow-up clean" },
+  { name: "TPM cleaning",        color: "#D9A0CA", text: "#000", workDays: [1,2,3,4,5,6], schedMode: "none", holidays: [], defaultTaskName: "Follow-up clean" },
   { name: "Diamond Clean",       color: "#9F7BB8", text: "#fff", workDays: [1,2,3,4,5], schedMode: "none", holidays: [], defaultTaskName: "Clean carpets" },
   { name: "End of turn",         color: "#E06060", text: "#fff", workDays: [0,1,2,3,4,5,6], schedMode: "manual", holidays: [], defaultTaskName: "Lease start" },
 ];
@@ -188,7 +227,7 @@ const DEFAULT_TASK_TEMPLATE = [
   { resource: "Flexible",            dur: 1, scheduling: "auto" },
   { resource: "Merry Maids",         dur: 1, scheduling: "auto" },
   { resource: "TPM cleaning",        dur: 1, scheduling: "auto" },
-  { resource: "Diamond Clean",       dur: 1, scheduling: "auto", condition: "hasCarpet" },
+  { resource: "Diamond Clean",       dur: 1, scheduling: "auto", autoMode: "alap", condition: "hasCarpet" },
   { resource: "End of turn",         dur: 1, scheduling: "manual", useEndDate: true },
 ];
 
@@ -225,7 +264,7 @@ function TaskBar({ x, w, y, h, color, isAuto, isHovered, isSelected, onHoverChan
 
   // Build the bar shape path with wasp waist on non-working days
   const barPath = useMemo(() => {
-    if (!startDate || !resourceWorkDays || calSpan <= 0) return null;
+    if (!startDate || !resourceWorkDays || resourceWorkDays.length === 0 || calSpan <= 0) return null;
 
     const holSet = new Set((resourceHolidays || []).map(h => dateKey(h)));
     const isWorking = (dayIdx) => {
@@ -421,11 +460,15 @@ function Sidebar({ task, group, gi, ti, onUpdate, onExpandAll, onCollapseAll, re
         ))}
 
         {/* Auto sub-mode */}
-        {task.scheduling === "auto" && field("Auto Mode", toggle(
-          [{ label: "ASAP", value: "asap" }, { label: "ALAP", value: "alap" }],
-          task.autoMode || "asap",
-          (v) => onUpdate(gi, ti, { autoMode: v })
-        ))}
+        {task.scheduling === "auto" && (() => {
+          const nextTask = group && group.tasks[ti + 1];
+          const alapAllowed = nextTask && nextTask.scheduling === "manual";
+          return field("Auto Mode", toggle(
+            [{ label: "ASAP", value: "asap" }, { label: "ALAP", value: "alap", disabled: !alapAllowed }],
+            task.autoMode || "asap",
+            (v) => onUpdate(gi, ti, { autoMode: v })
+          ));
+        })()}
 
         {/* Start date */}
         {task.scheduling === "manual" && field("Start Date",
@@ -1590,6 +1633,43 @@ export default function TurnTamer() {
   const [versionMenuId, setVersionMenuId] = useState(null); // which version's ⋮ menu is open
   const [confirmRestore, setConfirmRestore] = useState(null); // version entry to confirm restore
   const versionSnapsRef = useRef({}); // in-memory cache of version snapshots
+
+  // ── Auth State ──
+  const [authUser, setAuthUser] = useState(null); // Firebase user object or null
+  const [authLoading, setAuthLoading] = useState(true);
+  const [firebaseReady, setFirebaseReady] = useState(false);
+  // In artifact sandbox (no Firebase): owner mode for testing. In production: check auth.
+  const isOwner = firebaseReady ? (authUser && authUser.uid === OWNER_UID) : true;
+
+  useEffect(() => {
+    let unsub = null;
+    initFirebase().then(fb => {
+      if (fb) {
+        setFirebaseReady(true);
+        fb.authMod.getRedirectResult(fb.auth).catch(e => console.error("Redirect result error:", e));
+        unsub = fb.authMod.onAuthStateChanged(fb.auth, (user) => {
+          setAuthUser(user);
+          setAuthLoading(false);
+          if (user) console.log("Signed in as:", user.displayName, "UID:", user.uid);
+        });
+      } else {
+        // Artifact sandbox — no auth, owner mode for testing
+        setAuthLoading(false);
+      }
+    });
+    return () => { if (unsub) unsub(); };
+  }, []);
+
+  const handleLogin = async () => {
+    if (!_fb) return;
+    try { await _fb.authMod.signInWithRedirect(_fb.auth, _fb.provider); }
+    catch (e) { console.error("Login failed:", e); }
+  };
+  const handleLogout = async () => {
+    if (!_fb) return;
+    try { await _fb.authMod.signOut(_fb.auth); }
+    catch (e) { console.error("Logout failed:", e); }
+  };
   const ganttRef = useRef(null);
   const outlineRef = useRef(null);
   const headerRef = useRef(null);
@@ -1684,7 +1764,7 @@ export default function TurnTamer() {
   useEffect(() => {
     (async () => {
       try {
-        const res = await window.storage.get("tt-settings");
+        const res = await appStorage.get("tt-settings");
         if (res && res.value) {
           const data = JSON.parse(res.value);
           if (data.resources) {
@@ -1716,7 +1796,7 @@ export default function TurnTamer() {
   // Save settings whenever resources, groups, or project dates change (debounced)
   const saveTimerRef = useRef(null);
   useEffect(() => {
-    if (!storageLoaded || viewingVersion) return;
+    if (!storageLoaded || viewingVersion || !isOwner) return;
     if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
     saveTimerRef.current = setTimeout(() => {
       const data = {
@@ -1739,10 +1819,10 @@ export default function TurnTamer() {
         projectEnd: projectEnd.toISOString(),
         taskTemplate,
       };
-      window.storage.set("tt-settings", JSON.stringify(data)).catch(() => {});
+      appStorage.set("tt-settings", JSON.stringify(data)).catch(() => {});
     }, 400);
     return () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); };
-  }, [resources, groups, projectStart, projectEnd, taskTemplate, storageLoaded, viewingVersion]);
+  }, [resources, groups, projectStart, projectEnd, taskTemplate, storageLoaded, viewingVersion, isOwner]);
 
   const clearSelection = useCallback(() => {
     setSelected(null); setSelectedResource(null); setSelectedProject(false); setSelectedGroup(null);
@@ -1773,7 +1853,7 @@ export default function TurnTamer() {
 
   const loadVersionList = useCallback(async () => {
     try {
-      const res = await window.storage.get("tt-versions");
+      const res = await appStorage.get("tt-versions");
       if (res && res.value) {
         const allVersions = JSON.parse(res.value);
         setVersionList(allVersions.index || []);
@@ -1784,55 +1864,50 @@ export default function TurnTamer() {
     } catch { setVersionList([]); }
   }, []);
 
-  const saveVersion = useCallback((name) => {
-    if (viewingVersion) return;
+  const saveVersion = useCallback((name, opts) => {
+    if (viewingVersion || (!isOwner && !(opts && opts.allowNonOwner))) return;
     try {
       const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-
-      // Auto-generate X.Y version name if none provided
-      // X increments per calendar day, Y increments within same day
       let versionName = name;
-      if (!versionName) {
-        const today = new Date().toDateString();
-        // Parse existing version names
-        let maxMajor = 0;
-        let todayMajor = null;
-        let todayMaxMinor = -1;
-        versionList.forEach(v => {
-          const m = v.name && v.name.match(/^Version\s+(\d+)\.(\d+)$/i);
-          if (!m) return;
-          const major = parseInt(m[1]), minor = parseInt(m[2]);
-          if (major > maxMajor) maxMajor = major;
-          const vDate = new Date(v.timestamp).toDateString();
-          if (vDate === today) {
-            todayMajor = major;
-            if (minor > todayMaxMinor) todayMaxMinor = minor;
-          }
-        });
-        if (todayMajor !== null) {
-          // Same day: increment minor
-          versionName = `Version ${todayMajor}.${todayMaxMinor + 1}`;
-        } else {
-          // New day: increment major, start at .0
-          versionName = `Version ${maxMajor + 1}.0`;
-        }
-      }
-
-      const entry = { id, name: versionName, timestamp: new Date().toISOString() };
       const snap = serializeState();
 
       // Write to in-memory cache immediately
       versionSnapsRef.current[id] = snap;
 
-      // Update UI immediately
+      // Update UI immediately — name generation uses prev (the real current list)
       setVersionList(prev => {
+        // Auto-generate X.Y version name if none provided
+        if (!versionName) {
+          const today = new Date().toDateString();
+          let maxMajor = 0;
+          let todayMajor = null;
+          let todayMaxMinor = -1;
+          prev.forEach(v => {
+            const m = v.name && v.name.match(/^Version\s+(\d+)\.(\d+)$/i);
+            if (!m) return;
+            const major = parseInt(m[1]), minor = parseInt(m[2]);
+            if (major > maxMajor) maxMajor = major;
+            const vDate = new Date(v.timestamp).toDateString();
+            if (vDate === today) {
+              todayMajor = major;
+              if (minor > todayMaxMinor) todayMaxMinor = minor;
+            }
+          });
+          if (todayMajor !== null) {
+            versionName = `Version ${todayMajor}.${todayMaxMinor + 1}`;
+          } else {
+            versionName = `Version ${maxMajor + 1}.0`;
+          }
+        }
+
+        const entry = { id, name: versionName, timestamp: new Date().toISOString() };
         const newList = [entry, ...prev].slice(0, 30);
         const keepIds = new Set(newList.map(v => v.id));
         Object.keys(versionSnapsRef.current).forEach(k => { if (!keepIds.has(k)) delete versionSnapsRef.current[k]; });
         (async () => {
           try {
             const allVersions = { index: newList, snaps: { ...versionSnapsRef.current } };
-            await window.storage.set("tt-versions", JSON.stringify(allVersions));
+            await appStorage.set("tt-versions", JSON.stringify(allVersions));
           } catch (e) { console.error("Storage write failed:", e); }
         })();
         return newList;
@@ -1845,14 +1920,14 @@ export default function TurnTamer() {
       setTimeout(() => setDeleteHint(null), 4000);
       return null;
     }
-  }, [serializeState, viewingVersion, versionList]);
+  }, [serializeState, viewingVersion, isOwner]);
 
   const getVersionSnap = useCallback(async (id) => {
     // Try in-memory cache first
     if (versionSnapsRef.current[id]) return versionSnapsRef.current[id];
     // Fall back to storage
     try {
-      const res = await window.storage.get("tt-versions");
+      const res = await appStorage.get("tt-versions");
       if (res && res.value) {
         const allVersions = JSON.parse(res.value);
         versionSnapsRef.current = allVersions.snaps || {};
@@ -1867,7 +1942,10 @@ export default function TurnTamer() {
     if (!snapData) { setDeleteHint("Version data not found"); setTimeout(() => setDeleteHint(null), 3000); return; }
     try {
       const data = deserializeState(snapData);
-      setSavedState({ groups, resources, projectStart, projectEnd, taskTemplate });
+      // Only stash live state on first preview — clicking between versions preserves the original stash
+      if (!viewingVersion) {
+        setSavedState({ groups, resources, projectStart, projectEnd, taskTemplate });
+      }
       setGroups(data.groups);
       setResources(data.resources);
       setProjectStart(data.projectStart);
@@ -1876,7 +1954,7 @@ export default function TurnTamer() {
       setViewingVersion(entry);
       clearSelection();
     } catch (e) { setDeleteHint("Error loading version"); setTimeout(() => setDeleteHint(null), 3000); }
-  }, [groups, resources, projectStart, projectEnd, taskTemplate, clearSelection, getVersionSnap]);
+  }, [groups, resources, projectStart, projectEnd, taskTemplate, viewingVersion, clearSelection, getVersionSnap]);
 
   const exitPreview = useCallback(() => {
     if (!savedState) return;
@@ -1890,6 +1968,7 @@ export default function TurnTamer() {
   }, [savedState]);
 
   const restoreVersion = useCallback(async (entry) => {
+    if (!isOwner) return;
     const snapData = await getVersionSnap(entry.id);
     if (!snapData) { setDeleteHint("Version data not found"); setTimeout(() => setDeleteHint(null), 3000); return; }
     try {
@@ -1903,39 +1982,41 @@ export default function TurnTamer() {
       setProjectEnd(data.projectEnd);
       setTaskTemplate(data.taskTemplate);
     } catch (e) { setDeleteHint("Error restoring version"); setTimeout(() => setDeleteHint(null), 3000); }
-  }, [pushUndo, getVersionSnap]);
+  }, [pushUndo, getVersionSnap, isOwner]);
 
   const renameVersion = useCallback((id, name) => {
+    if (!isOwner) return;
     setVersionList(prev => {
       const newList = prev.map(v => v.id === id ? { ...v, name } : v);
       // Persist in background
       (async () => {
         try {
-          const res = await window.storage.get("tt-versions");
+          const res = await appStorage.get("tt-versions");
           if (res && res.value) {
             const allVersions = JSON.parse(res.value);
             allVersions.index = newList;
-            await window.storage.set("tt-versions", JSON.stringify(allVersions));
+            await appStorage.set("tt-versions", JSON.stringify(allVersions));
           }
         } catch {}
       })();
       return newList;
     });
-  }, []);
+  }, [isOwner]);
 
   const deleteVersion = useCallback(async (id) => {
+    if (!isOwner) return;
     if (viewingVersion && viewingVersion.id === id) exitPreview();
     delete versionSnapsRef.current[id];
     try {
-      const res = await window.storage.get("tt-versions");
+      const res = await appStorage.get("tt-versions");
       if (!res || !res.value) return;
       const allVersions = JSON.parse(res.value);
       allVersions.index = (allVersions.index || []).filter(v => v.id !== id);
       if (allVersions.snaps) delete allVersions.snaps[id];
-      await window.storage.set("tt-versions", JSON.stringify(allVersions));
+      await appStorage.set("tt-versions", JSON.stringify(allVersions));
       setVersionList(allVersions.index);
     } catch {}
-  }, [viewingVersion, exitPreview]);
+  }, [viewingVersion, exitPreview, isOwner]);
 
   // Auto-save version on open (once after storage loads)
   const versionSavedRef = useRef(false);
@@ -1952,6 +2033,17 @@ export default function TurnTamer() {
     }
   }, [storageLoaded]);
 
+  // ── Report Version ──
+  // When a non-owner runs a report, we create one version per page-load to capture
+  // the owner's latest changes. Subsequent reports in the same session reuse it.
+  const reportVersionRef = useRef(null);
+  const saveReportVersion = useCallback(() => {
+    if (reportVersionRef.current) return reportVersionRef.current;
+    const name = saveVersion(null, { allowNonOwner: true });
+    if (name) reportVersionRef.current = name;
+    return name;
+  }, [saveVersion]);
+
   const resourceMap = useMemo(() => {
     const m = {};
     resources.forEach(v => { m[v.name] = v; });
@@ -1960,11 +2052,13 @@ export default function TurnTamer() {
   const getResource = useCallback((name) => resourceMap[name] || { color: "#ccc", text: "#000", workDays: [1,2,3,4,5], schedMode: "none", holidays: [], milestone: false }, [resourceMap]);
 
   const updateResource = useCallback((name, patch) => {
+    if (!isOwner) return;
     pushUndo(true);
     setResources(prev => prev.map(v => v.name === name ? { ...v, ...patch } : v));
-  }, [pushUndo]);
+  }, [pushUndo, isOwner]);
 
   const renameResource = useCallback((oldName, newName) => {
+    if (!isOwner) return;
     if (!newName || newName === oldName) return;
     // Check for duplicate names
     if (resources.some(v => v.name === newName)) return;
@@ -1988,7 +2082,7 @@ export default function TurnTamer() {
       delete next[oldKey];
       return next;
     });
-  }, [resources, pushUndo]);
+  }, [resources, pushUndo, isOwner]);
 
   const reorderResource = useCallback((fromName, toName) => {
     if (!fromName || !toName || fromName === toName) return;
@@ -2019,11 +2113,13 @@ export default function TurnTamer() {
   }, [resources, pushUndo]);
 
   const updateGroup = useCallback((gi, patch) => {
+    if (!isOwner) return;
     pushUndo(true);
     setGroups(prev => prev.map((g, i) => i === gi ? { ...g, ...patch } : g));
-  }, [pushUndo]);
+  }, [pushUndo, isOwner]);
 
   const toggleGlobalHoliday = useCallback((dt, action) => {
+    if (!isOwner) return;
     pushUndo();
     const key = dateKey(dt);
     setResources(prev => prev.map(v => {
@@ -2036,7 +2132,7 @@ export default function TurnTamer() {
       }
       return v;
     }));
-  }, [pushUndo]);
+  }, [pushUndo, isOwner]);
 
   // Resolve auto-scheduled tasks within a group: ASAP tasks start at end of previous task
   const nextWorkingDay = useCallback((date, resource) => {
@@ -2050,6 +2146,29 @@ export default function TurnTamer() {
     }
     return d;
   }, []);
+
+  // Walk backward from deadline by dur working days to find the latest possible start.
+  // deadline is exclusive (the day AFTER the task must finish, i.e. the next task's start).
+  const latestStartBefore = useCallback((deadline, dur, resource) => {
+    if (resource.milestone || dur <= 0) return deadline;
+    if (!resource.workDays || resource.workDays.length === 0) return deadline;
+    const holSet = new Set((resource.holidays || []).map(h => dateKey(h)));
+    const d = new Date(deadline);
+    d.setDate(d.getDate() - 1); // step to the last calendar day the task could occupy
+    let count = 0;
+    let safety = 400;
+    // Walk backward counting working days
+    while (safety-- > 0) {
+      if (resource.workDays.includes(d.getDay()) && !holSet.has(dateKey(d))) {
+        count++;
+        if (count >= dur) return new Date(d); // this is the start date
+      }
+      d.setDate(d.getDate() - 1);
+    }
+    return new Date(deadline); // fallback
+  }, []);
+
+  const alapRevertRef = useRef([]); // tracks names of tasks reverted from ALAP → ASAP
 
   const resolveGroup = useCallback((tasks) => {
     const resolved = [...tasks];
@@ -2066,34 +2185,46 @@ export default function TurnTamer() {
           prevEnd = addD(prev.start, pSpan);
         }
         const currRes = getResource(curr.resource);
-        if (curr.autoMode === "alap" && i < resolved.length - 1) {
-          let nextStart = null;
-          for (let j = i + 1; j < resolved.length; j++) {
-            if (resolved[j].scheduling === "manual") {
-              nextStart = resolved[j].start;
-              break;
-            }
-          }
-          if (nextStart) {
-            const cSpan = calendarSpan(prevEnd, curr.dur, currRes.workDays, currRes.holidays);
-            const latestStart = addD(nextStart, -cSpan);
-            curr.start = latestStart > prevEnd ? nextWorkingDay(latestStart, currRes) : nextWorkingDay(prevEnd, currRes);
-          } else {
-            curr.start = nextWorkingDay(prevEnd, currRes);
-          }
+        // ALAP: only valid if the immediately next task exists and is manual
+        const nextTask = i < resolved.length - 1 ? resolved[i + 1] : null;
+        const nextIsManual = nextTask && nextTask.scheduling === "manual";
+
+        if (curr.autoMode === "alap" && nextIsManual) {
+          // Walk backward from next task's start by curr.dur working days
+          const latestStart = latestStartBefore(nextTask.start, curr.dur, currRes);
+          // Don't start before previous task ends
+          curr.start = latestStart >= prevEnd ? latestStart : nextWorkingDay(prevEnd, currRes);
         } else {
+          // If ALAP but constraint not met, revert to ASAP
+          if (curr.autoMode === "alap") {
+            curr.autoMode = "asap";
+            alapRevertRef.current.push(curr.baseName || curr.resource);
+          }
           curr.start = nextWorkingDay(prevEnd, currRes);
         }
       }
       resolved[i] = curr;
     }
     return resolved;
-  }, [getResource, nextWorkingDay]);
+  }, [getResource, nextWorkingDay, latestStartBefore]);
 
   // Resolve all groups on initial load and when resources change
   useEffect(() => {
     setGroups(prev => prev.map(g => ({ ...g, tasks: resolveGroup(g.tasks) })));
   }, [resolveGroup]);
+
+  // Show toast when ALAP tasks are reverted to ASAP
+  useEffect(() => {
+    if (alapRevertRef.current.length > 0) {
+      const names = [...new Set(alapRevertRef.current)];
+      alapRevertRef.current = [];
+      const msg = names.length === 1
+        ? `"${names[0]}" reverted from ALAP to ASAP (next task is not manual)`
+        : `${names.length} tasks reverted from ALAP to ASAP (next task is not manual)`;
+      setDeleteHint(msg);
+      setTimeout(() => setDeleteHint(null), 4000);
+    }
+  });
 
   const deleteSelected = useCallback(() => {
     pushUndo();
@@ -2123,12 +2254,12 @@ export default function TurnTamer() {
     const tag = e.target.tagName;
     const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
-    if (mod && e.key === "z" && !e.shiftKey) { e.preventDefault(); undo(); }
-    if (mod && e.key === "z" && e.shiftKey) { e.preventDefault(); redo(); }
-    if (mod && e.key === "y") { e.preventDefault(); redo(); }
+    if (mod && e.key === "z" && !e.shiftKey && !inField && isOwner && !viewingVersion) { e.preventDefault(); undo(); }
+    if (mod && e.key === "z" && e.shiftKey && !inField && isOwner && !viewingVersion) { e.preventDefault(); redo(); }
+    if (mod && e.key === "y" && !inField && isOwner && !viewingVersion) { e.preventDefault(); redo(); }
 
     // Copy selected task
-    if (mod && e.key === "c" && !inField && selected) {
+    if (mod && e.key === "c" && !inField && selected && isOwner && !viewingVersion) {
       const task = groups[selected.gi]?.tasks[selected.ti];
       if (task) {
         clipboardRef.current = JSON.parse(JSON.stringify(task, (k, v) => v instanceof Date ? v.toISOString() : v));
@@ -2136,7 +2267,7 @@ export default function TurnTamer() {
     }
 
     // Paste before selected task
-    if (mod && e.key === "v" && !inField && clipboardRef.current && selected) {
+    if (mod && e.key === "v" && !inField && clipboardRef.current && selected && isOwner && !viewingVersion) {
       e.preventDefault();
       pushUndo();
       const copied = JSON.parse(JSON.stringify(clipboardRef.current), (k, v) => {
@@ -2155,6 +2286,7 @@ export default function TurnTamer() {
     const isDel = e.key === "Delete" || e.key === "Backspace";
     if (isDel) {
       if (inField) return;
+      if (!isOwner || viewingVersion) return;
       e.preventDefault();
       if (mod) {
         deleteSelected();
@@ -2166,7 +2298,7 @@ export default function TurnTamer() {
         }
       }
     }
-  }, [undo, redo, deleteSelected, selected, selectedGroup, selectedResource, groups, resolveGroup, pushUndo]);
+  }, [undo, redo, deleteSelected, selected, selectedGroup, selectedResource, groups, resolveGroup, pushUndo, isOwner]);
 
   // ── Task Template ──
   // The template is stored as state (initialized from DEFAULT_TASK_TEMPLATE) so that
@@ -2188,7 +2320,7 @@ export default function TurnTamer() {
           dur: tmpl.dur,
           type: "task",
           scheduling: tmpl.scheduling || "auto",
-          autoMode: "asap",
+          autoMode: tmpl.autoMode || "asap",
         }));
       return {
         id: maxId + i + 1,
@@ -2275,6 +2407,7 @@ export default function TurnTamer() {
   const selectedTask = selected ? groups[selected.gi]?.tasks[selected.ti] : null;
 
   const applySchedulingRule = useCallback((resourceName, mode) => {
+    if (!isOwner) return;
     pushUndo();
     setGroups(prev => prev.map(g => {
       const updated = g.tasks.map(t => {
@@ -2283,9 +2416,10 @@ export default function TurnTamer() {
       });
       return { ...g, tasks: resolveGroup(updated) };
     }));
-  }, [resolveGroup, pushUndo]);
+  }, [resolveGroup, pushUndo, isOwner]);
 
   const updateTask = useCallback((gi, ti, patch) => {
+    if (!isOwner) return;
     pushUndo(true);
     setGroups(prev => prev.map((g, gIdx) => {
       if (gIdx !== gi) return g;
@@ -2295,7 +2429,7 @@ export default function TurnTamer() {
       });
       return { ...g, tasks: resolveGroup(updated) };
     }));
-  }, [resolveGroup, pushUndo]);
+  }, [resolveGroup, pushUndo, isOwner]);
 
   const { rangeStart, totalDays } = useMemo(() => {
     let minD = null, maxD = null;
@@ -2337,6 +2471,18 @@ export default function TurnTamer() {
     });
     return spans;
   }, [groups]);
+
+  // Pre-compute per-day holiday counts across all resources (used by Gantt shading)
+  const ganttHolidayCounts = useMemo(() => {
+    const counts = {};
+    resources.forEach(v => {
+      (v.holidays || []).forEach(hol => {
+        const k = dateKey(hol);
+        counts[k] = (counts[k] || 0) + 1;
+      });
+    });
+    return counts;
+  }, [resources]);
 
   const rows = useMemo(() => {
     const r = [];
@@ -2425,12 +2571,15 @@ export default function TurnTamer() {
   const barX = (date) => diffD(rangeStart, date) * dayW;
 
   // ── Drag ──
+  const lastDragValRef = useRef(null); // tracks last applied drag value to skip redundant updates
   const handleMouseMove = useCallback((e) => {
     if (!drag) return;
     const dx = e.clientX - drag.startMouseX;
     if (drag.mode === "move") {
       const newX = snapToDay(drag.origX + dx);
       const dayOffset = Math.round(newX / dayW) - Math.round(drag.origX / dayW);
+      if (dayOffset === lastDragValRef.current) return;
+      lastDragValRef.current = dayOffset;
       const newStart = addD(drag.origStart, dayOffset);
       setGroups(prev => prev.map((g, gi) => {
         if (gi !== drag.gi) return g;
@@ -2443,6 +2592,8 @@ export default function TurnTamer() {
     } else if (drag.mode === "resize") {
       const newCalW = Math.max(dayW, snapToDay(drag.origCalW + dx) || dayW);
       const calDays = Math.max(1, Math.round(newCalW / dayW));
+      if (calDays === lastDragValRef.current) return;
+      lastDragValRef.current = calDays;
       // Convert calendar days back to working days for this resource
       const task = groups[drag.gi].tasks[drag.ti];
       const resource = getResource(task.resource);
@@ -2478,8 +2629,10 @@ export default function TurnTamer() {
   }, [drag, handleMouseMove, handleMouseUp]);
 
   const startDrag = (e, gi, ti, mode) => {
+    if (!isOwner || viewingVersion) return;
     e.stopPropagation();
     pushUndo();
+    lastDragValRef.current = null;
     const t = groups[gi].tasks[ti];
     const v = getResource(t.resource);
     const calW = calendarSpan(t.start, t.dur, v.workDays, v.holidays) * dayW;
@@ -2513,6 +2666,84 @@ export default function TurnTamer() {
   // Split-view refs
   const ganttRef2 = useRef(null); // resource chart body in split mode
   const outlineRef2 = useRef(null); // resource outline in split mode
+  const selectionSourceRef = useRef(null); // "gantt" or "resource" — which panel was clicked
+
+  // ── Split-view cross-scroll: selecting a task scrolls the OTHER panel to it ──
+  useEffect(() => {
+    if (viewMode !== "split" || !selected) return;
+    const { gi, ti } = selected;
+    const task = groups[gi]?.tasks[ti];
+    if (!task) return;
+    const source = selectionSourceRef.current; // "gantt" | "resource" | null
+
+    // Auto-expand collapsed groups in the opposite panel
+    const resKey = `res-${task.resource}`;
+    const group = groups[gi];
+    let needsExpand = false;
+    const expandPatch = {};
+    if (source !== "resource" && collapsed[resKey]) {
+      expandPatch[resKey] = false;
+      needsExpand = true;
+    }
+    if (source !== "gantt" && group && collapsed[group.id]) {
+      expandPatch[group.id] = false;
+      needsExpand = true;
+    }
+    if (needsExpand) {
+      setCollapsed(c => ({ ...c, ...expandPatch }));
+      return; // will re-run after rows/resourceRows update
+    }
+
+    // Defer scroll to after React commits, so selection highlight is stable
+    const timer = setTimeout(() => {
+      // Scroll Resource panel (only if click came from Gantt or unknown)
+      if (source !== "resource") {
+        let resRowIndex = -1;
+        for (let i = 0; i < resourceRows.length; i++) {
+          const row = resourceRows[i];
+          if (row.type === "resTask" && row.groupIndex === gi && row.taskIndex === ti) {
+            resRowIndex = i;
+            break;
+          }
+        }
+        if (resRowIndex >= 0) {
+          const targetY = (resRowIndex + 1) * ROW_H;
+          if (ganttRef2.current) {
+            const panelH = ganttRef2.current.clientHeight;
+            ganttRef2.current.scrollTop = Math.max(0, targetY - panelH / 3);
+          }
+          if (outlineRef2.current) {
+            const panelH = outlineRef2.current.clientHeight;
+            outlineRef2.current.scrollTop = Math.max(0, targetY - panelH / 3);
+          }
+        }
+      }
+
+      // Scroll Gantt panel (only if click came from Resource or unknown)
+      if (source !== "gantt") {
+        let ganttRowIndex = -1;
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          if (row.type === "task" && row.groupIndex === gi && row.taskIndex === ti) {
+            ganttRowIndex = i;
+            break;
+          }
+        }
+        if (ganttRowIndex >= 0) {
+          const targetY = ganttRowIndex * ROW_H;
+          if (ganttRef.current) {
+            const panelH = ganttRef.current.clientHeight;
+            ganttRef.current.scrollTop = Math.max(0, targetY - panelH / 3);
+          }
+          if (outlineRef.current) {
+            const panelH = outlineRef.current.clientHeight;
+            outlineRef.current.scrollTop = Math.max(0, targetY - panelH / 3);
+          }
+        }
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selected, viewMode, resourceRows, rows, groups, collapsed]);
 
   // ── Render helpers (used by both single and split views) ──
   const renderTimelineHeader = (ref) => (
@@ -2537,19 +2768,14 @@ export default function TurnTamer() {
       {days.filter(d => d.weekend).map((d, i) => (
         <div key={`we-${i}`} data-bg="1" style={{ position: "absolute", left: d.x, top: 0, width: dayW, height: h, background: "#f6f6f6", zIndex: 0 }} />
       ))}
-      {(() => {
-        const total = resources.length;
-        return days.map((d, i) => {
-          const key = dateKey(d.date);
-          let count = 0;
-          resources.forEach(v => { if ((v.holidays || []).some(h => dateKey(h) === key)) count++; });
-          if (count === 0) return null;
-          const isFull = count === total;
-          return (
-            <div key={`gh-${i}`} data-bg="1" style={{ position: "absolute", left: d.x, top: 0, width: dayW, height: h, background: isFull ? "rgba(224, 96, 96, 0.12)" : "repeating-linear-gradient(45deg, rgba(224,96,96,0.1), rgba(224,96,96,0.1) 3px, rgba(224,96,96,0.03) 3px, rgba(224,96,96,0.03) 6px)", zIndex: 0 }} />
-          );
-        }).filter(Boolean);
-      })()}
+      {days.map((d, i) => {
+        const count = ganttHolidayCounts[dateKey(d.date)] || 0;
+        if (count === 0) return null;
+        const isFull = count === resources.length;
+        return (
+          <div key={`gh-${i}`} data-bg="1" style={{ position: "absolute", left: d.x, top: 0, width: dayW, height: h, background: isFull ? "rgba(224, 96, 96, 0.12)" : "repeating-linear-gradient(45deg, rgba(224,96,96,0.1), rgba(224,96,96,0.1) 3px, rgba(224,96,96,0.03) 3px, rgba(224,96,96,0.03) 6px)", zIndex: 0 }} />
+        );
+      }).filter(Boolean)}
     </>
   );
 
@@ -2568,7 +2794,7 @@ export default function TurnTamer() {
         }
         const topPx = (startRi + 1) * ROW_H;
         const hPx = count * ROW_H;
-        const holSet = new Set((resource.holidays || []).map(h => dateKey(h)));
+        const holSet = new Set((resource.holidays || []).map(hol => dateKey(hol)));
         days.forEach((d, di) => {
           const isOff = !resource.workDays.includes(d.date.getDay());
           const isHol = holSet.has(dateKey(d.date));
@@ -2663,7 +2889,7 @@ export default function TurnTamer() {
         const isTaskDragOver = dragTaskSource && dragTaskTarget && dragTaskTarget.gi === row.index && dragTaskTarget.ti === -1;
         return (
           <div key={`g-${g.id}`}
-            draggable
+            draggable={!!isOwner && !viewingVersion}
             onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; setDragReorderGi(row.index); setDragTaskSource(null); }}
             onDragOver={(e) => {
               e.preventDefault(); e.dataTransfer.dropEffect = "move";
@@ -2692,7 +2918,7 @@ export default function TurnTamer() {
       const isTaskTarget = dragTaskSource && dragTaskTarget && dragTaskTarget.gi === gi && dragTaskTarget.ti === ti && !(dragTaskSource.gi === gi && dragTaskSource.ti === ti);
       return (
         <div key={`t-${gi}-${ti}`}
-          draggable
+          draggable={!!isOwner && !viewingVersion}
           onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; setDragTaskSource({ gi, ti }); setDragReorderGi(null); }}
           onDragOver={(e) => {
             e.preventDefault(); e.dataTransfer.dropEffect = "move";
@@ -2726,7 +2952,7 @@ export default function TurnTamer() {
           const isDragOver = dragOverRes === row.resource.name && dragReorderRes && dragReorderRes !== row.resource.name;
           return (
             <div key={key}
-              draggable
+              draggable={!!isOwner && !viewingVersion}
               onDragStart={(e) => { e.dataTransfer.effectAllowed = "move"; setDragReorderRes(row.resource.name); }}
               onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; if (dragReorderRes) setDragOverRes(row.resource.name); }}
               onDrop={(e) => { e.preventDefault(); if (dragReorderRes) { reorderResource(dragReorderRes, row.resource.name); setDragReorderRes(null); setDragOverRes(null); } }}
@@ -2768,35 +2994,40 @@ export default function TurnTamer() {
       <div style={{ height: 36, background: "#f5f5f5", borderBottom: "1px solid #d0d0d0", display: "flex", alignItems: "center", padding: "0 12px", gap: 12, flexShrink: 0 }}>
         <span style={{ fontWeight: 600, fontSize: 14, color: "#555" }}>TT</span>
         <span style={{ color: "#888" }}>Turnover {CURRENT_YEAR}</span>
-        <button onClick={() => setShowImport(true)} style={{
-          padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
-          borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
-        }}>Import</button>
-        {viewMode !== "resource" && (
+        {isOwner && (
+          <button onClick={() => setShowImport(true)} style={{
+            padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
+            borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
+          }}>Import</button>
+        )}
+        {isOwner && viewMode !== "resource" && (
           <button onClick={() => setShowAddGroup(true)} style={{
             padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
             borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
           }}>+ Add Turn</button>
         )}
-        {viewMode !== "gantt" && (
+        {isOwner && viewMode !== "gantt" && (
           <button onClick={addResource} style={{
             padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
             borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
           }}>+ Add Resource</button>
         )}
-        <button onClick={sortGroupsByDate} style={{
+        {isOwner && (
+          <button onClick={sortGroupsByDate} style={{
+            padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
+            borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
+          }}>Sort by Date</button>
+        )}
+        <button onClick={() => !viewingVersion && setShowReport(true)} style={{
           padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
-          borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
-        }}>Sort by Date</button>
-        <button onClick={() => setShowReport(true)} style={{
-          padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
-          borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
+          borderRadius: 4, background: "#fff", cursor: viewingVersion ? "default" : "pointer",
+          color: viewingVersion ? "#bbb" : "#555",
         }}>Reports</button>
         <button onClick={() => { setShowVersions(!showVersions); clearSelection(); }} style={{
           padding: "4px 12px", fontSize: 11, fontWeight: 500, border: showVersions ? "1px solid #1a5cb0" : "1px solid #ccc",
           borderRadius: 4, background: showVersions ? "#2060c0" : "#fff", cursor: "pointer", color: showVersions ? "#fff" : "#555",
         }}>History</button>
-        {!viewingVersion && (
+        {isOwner && !viewingVersion && (
           <button onClick={() => saveVersion()} style={{
             padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc",
             borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
@@ -2804,7 +3035,7 @@ export default function TurnTamer() {
         )}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", border: "1px solid #ccc", borderRadius: 4, background: "#fff", overflow: "hidden" }}>
-            <button onClick={() => setZoom(z => Math.max(10, Math.round(z / 1.1)))} style={{
+            <button onClick={() => setZoom(z => Math.max(10, Math.round((Number(z) || 100) / 1.1)))} style={{
               width: 22, height: 22, border: "none", borderRight: "1px solid #e8e8e8",
               background: "transparent", cursor: "pointer", fontSize: 12, color: "#555", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
             }}>−</button>
@@ -2822,7 +3053,7 @@ export default function TurnTamer() {
               }}
             />
             <span style={{ fontSize: 10, color: "#888", marginRight: 2 }}>%</span>
-            <button onClick={() => setZoom(z => Math.min(500, Math.round(z * 1.1)))} style={{
+            <button onClick={() => setZoom(z => Math.min(500, Math.round((Number(z) || 100) * 1.1)))} style={{
               width: 22, height: 22, border: "none", borderLeft: "1px solid #e8e8e8",
               background: "transparent", cursor: "pointer", fontSize: 12, color: "#555", display: "flex", alignItems: "center", justifyContent: "center", padding: 0,
             }}>+</button>
@@ -2837,6 +3068,18 @@ export default function TurnTamer() {
             }}>{m === "gantt" ? "Gantt" : m === "resource" ? "Resource" : "Split"}</div>
           ))}
           </div>
+          {/* Login button — only shown in production (Firebase available) */}
+          {firebaseReady && (authLoading ? null : authUser ? (
+            <button onClick={handleLogout} title={`Signed in as ${authUser.displayName || authUser.email}`} style={{
+              padding: "4px 10px", fontSize: 10, fontWeight: 500, border: "1px solid #ccc",
+              borderRadius: 4, background: "#fff", cursor: "pointer", color: "#888",
+            }}>{isOwner ? "★" : "●"} Logout</button>
+          ) : (
+            <button onClick={handleLogin} style={{
+              padding: "4px 10px", fontSize: 10, fontWeight: 500, border: "1px solid #ccc",
+              borderRadius: 4, background: "#fff", cursor: "pointer", color: "#888",
+            }}>Login</button>
+          ))}
         </div>
       </div>
 
@@ -2846,10 +3089,10 @@ export default function TurnTamer() {
           <span style={{ color: "#785010", fontWeight: 600 }}>
             Viewing: {viewingVersion.name || new Date(viewingVersion.timestamp).toLocaleString()}
           </span>
-          <button onClick={() => { setConfirmRestore(viewingVersion); }} style={{
+          {isOwner && <button onClick={() => { setConfirmRestore(viewingVersion); }} style={{
             padding: "3px 10px", fontSize: 11, fontWeight: 600, border: "1px solid #c09030",
             borderRadius: 4, background: "#f0d870", cursor: "pointer", color: "#5a3e00",
-          }}>Restore this version</button>
+          }}>Restore this version</button>}
           <button onClick={exitPreview} style={{
             padding: "3px 10px", fontSize: 11, border: "1px solid #ccc",
             borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555",
@@ -2858,12 +3101,12 @@ export default function TurnTamer() {
       )}
 
       <div style={{ flex: 1, display: "flex", overflow: "hidden" }}>
-        <div style={{ flex: 1, display: "flex", overflow: "hidden", opacity: viewingVersion ? 0.5 : 1, pointerEvents: viewingVersion ? "none" : "auto" }}>
+        <div style={{ flex: 1, display: "flex", overflow: "hidden", opacity: viewingVersion ? 0.5 : 1 }}>
         {viewMode === "split" ? (
           /* ── Split View ── */
           <div ref={splitContainerRef} style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
             {/* Top: Gantt */}
-            <div style={{ flex: `${splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
+            <div onClickCapture={() => { selectionSourceRef.current = "gantt"; }} style={{ flex: `${splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
               <div style={{ width: LEFT_W, flexShrink: 0, borderRight: "1px solid #c0c0c0", display: "flex", flexDirection: "column" }}>
                 <div style={{ height: HEADER_H, borderBottom: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa", flexShrink: 0 }}>Title</div>
                 <div style={{ flex: 1, overflowY: "hidden" }} ref={outlineRef}
@@ -2892,7 +3135,7 @@ export default function TurnTamer() {
               <div style={{ width: 30, height: 3, borderRadius: 1.5, background: "#999" }} />
             </div>
             {/* Bottom: Resource */}
-            <div style={{ flex: `${1 - splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
+            <div onClickCapture={() => { selectionSourceRef.current = "resource"; }} style={{ flex: `${1 - splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
               <div style={{ width: LEFT_W, flexShrink: 0, borderRight: "1px solid #c0c0c0", display: "flex", flexDirection: "column" }}>
                 <div style={{ height: 22, borderBottom: "1px solid #c0c0c0", display: "flex", alignItems: "center", padding: "0 8px", fontWeight: 600, color: "#555", background: "#fafafa", flexShrink: 0, fontSize: 11 }}>Resource</div>
                 <div style={{ flex: 1, overflowY: "hidden" }} ref={outlineRef2}
@@ -2953,6 +3196,8 @@ export default function TurnTamer() {
         </div>
 
         {/* ── Right: Sidebar ── */}
+        <div style={{ position: "relative", flexShrink: 0 }}>
+        {(!isOwner || viewingVersion) && !showVersions && <div style={{ position: "absolute", inset: 0, zIndex: 10, cursor: "default" }} />}
         {showVersions ? (
           <div style={{ width: RIGHT_W, flexShrink: 0, borderLeft: "1px solid #c0c0c0", background: "#fafafa", overflowY: "auto", fontSize: 12, display: "flex", flexDirection: "column" }}>
             <div style={{ padding: 12, borderBottom: "1px solid #ddd" }}>
@@ -2987,6 +3232,7 @@ export default function TurnTamer() {
                           {v.name || dt.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}
                         </div>
                       )}
+                      {isOwner && (
                       <div style={{ position: "relative" }}>
                         <button onClick={(e) => {
                           e.stopPropagation();
@@ -3021,6 +3267,7 @@ export default function TurnTamer() {
                         </div>
                         )}
                       </div>
+                      )}
                     </div>
                     <div style={{ fontSize: 10, color: "#888", marginTop: 2 }}>
                       {dt.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" })} at {dt.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
@@ -3052,10 +3299,11 @@ export default function TurnTamer() {
         ) : (
           <ResourceSidebar resource={null} onUpdate={updateResource} onRename={renameResource} onAdd={addResource} onExpandAll={expandAll} onCollapseAll={collapseAll} onApplyRule={applySchedulingRule} />
         )}
+        </div>
       </div>
       {showImport && <ImportDialog onImport={handleImport} onClose={() => setShowImport(false)} />}
       {showAddGroup && <AddGroupDialog onAdd={(row) => { handleImport([row]); setShowAddGroup(false); }} onClose={() => setShowAddGroup(false)} />}
-      {showReport && <ReportDialog groups={groups} resources={resources} getResource={getResource} saveVersion={saveVersion} versionList={versionList} versionSnapsRef={versionSnapsRef} onClose={() => setShowReport(false)} />}
+      {showReport && <ReportDialog groups={groups} resources={resources} getResource={getResource} saveVersion={saveReportVersion} versionList={versionList} versionSnapsRef={versionSnapsRef} onClose={() => setShowReport(false)} />}
       {confirmRestore && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.3)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 100 }}>
           <div style={{ background: "#fff", borderRadius: 8, padding: 20, width: 380, boxShadow: "0 8px 30px rgba(0,0,0,0.2)" }}>
