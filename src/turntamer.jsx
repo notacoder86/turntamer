@@ -12,7 +12,7 @@ const FIREBASE_CONFIG = {
 };
 
 // Owner's Google account UID — set this after first login (check console log)
-const OWNER_UID = "YOUR_OWNER_UID";
+const OWNER_UID = "7efT1SBx4RfEppVzBHqFmMyoWo13";
 
 // ── Dual-mode storage: Firebase in production, window.storage in artifact sandbox ──
 let _fb = null; // lazily initialized Firebase references
