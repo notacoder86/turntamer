@@ -1759,8 +1759,10 @@ export default function TurnTamer() {
     return () => document.removeEventListener("click", handler);
   }, [versionMenuId]);
 
-  // Load persisted settings on mount
+  // Load persisted settings once auth status is known
+  // (must wait for Firebase init so appStorage reads from the right source)
   useEffect(() => {
+    if (authLoading) return; // wait until Firebase auth resolves
     (async () => {
       try {
         const res = await appStorage.get("tt-settings");
@@ -1790,7 +1792,7 @@ export default function TurnTamer() {
       } catch (e) { /* no saved data */ }
       setStorageLoaded(true);
     })();
-  }, []);
+  }, [authLoading]);
 
   // Save settings whenever resources, groups, or project dates change (debounced)
   const saveTimerRef = useRef(null);
