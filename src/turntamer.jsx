@@ -1760,7 +1760,7 @@ export default function TurnTamer() {
   }, [versionMenuId]);
 
   // Load persisted settings once auth status is known
-  // (must wait for Firebase init so appStorage reads from the right source)
+  // Re-runs when authUser changes (e.g. employee logs in after page load)
   useEffect(() => {
     if (authLoading) return; // wait until Firebase auth resolves
     (async () => {
@@ -1792,7 +1792,7 @@ export default function TurnTamer() {
       } catch (e) { /* no saved data */ }
       setStorageLoaded(true);
     })();
-  }, [authLoading]);
+  }, [authLoading, authUser]);
 
   // Save settings whenever resources, groups, or project dates change (debounced)
   const saveTimerRef = useRef(null);
