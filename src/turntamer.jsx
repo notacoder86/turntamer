@@ -2019,7 +2019,7 @@ export default function TurnTamer() {
     } catch {}
   }, [viewingVersion, exitPreview, isOwner]);
 
-  // Auto-save version on open (once after storage loads)
+  // Auto-save version on open (once after storage loads, only if data changed)
   const versionSavedRef = useRef(false);
   const saveVersionRef = useRef(saveVersion);
   saveVersionRef.current = saveVersion;
@@ -2028,8 +2028,25 @@ export default function TurnTamer() {
       versionSavedRef.current = true;
       (async () => {
         await loadVersionList();
-        // Delay to let resolveGroup settle, then save using ref for latest closure
-        setTimeout(() => saveVersionRef.current(), 800);
+        // Delay to let resolveGroup settle, then compare before saving
+        setTimeout(async () => {
+          // Check if current state differs from most recent version
+          const currentSnap = JSON.stringify(serializeState());
+          try {
+            const res = await appStorage.get("tt-versions");
+            if (res && res.value) {
+              const allVersions = JSON.parse(res.value);
+              const list = allVersions.index || [];
+              const snaps = allVersions.snaps || {};
+              if (list.length > 0 && snaps[list[0].id]) {
+                if (JSON.stringify(snaps[list[0].id]) === currentSnap) {
+                  return; // no changes since last version — skip save
+                }
+              }
+            }
+          } catch (e) { /* proceed to save if comparison fails */ }
+          saveVersionRef.current();
+        }, 800);
       })();
     }
   }, [storageLoaded]);
