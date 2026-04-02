@@ -1302,9 +1302,9 @@ function ReportDialog({ groups, resources, getResource, saveVersion, versionList
     return resources.filter(v => names.has(v.name) && !v.milestone);
   }, [groups, resources]);
 
-  // Only show numbered versions in dropdowns
+  // Show all versions in dropdowns
   const numberedVersions = useMemo(() => {
-    return (versionList || []).filter(v => v.name && /^Version\s+\d+\.\d+$/i.test(v.name));
+    return (versionList || []).filter(v => v.name);
   }, [versionList]);
 
   const allChecked = checkedResources.size === resourcesWithTasks.length && resourcesWithTasks.length > 0;
@@ -2568,20 +2568,16 @@ export default function TurnTamer() {
   const handleGanttScroll = useCallback(() => {
     if (!ganttRef.current || scrollingRef.current === "res") return;
     scrollingRef.current = "gantt";
-    const { scrollTop, scrollLeft } = ganttRef.current;
-    if (outlineRef.current) outlineRef.current.scrollTop = scrollTop;
-    if (headerRef.current) headerRef.current.scrollLeft = scrollLeft;
-    if (ganttRef2.current) ganttRef2.current.scrollLeft = scrollLeft;
+    // Split mode: sync horizontal scroll to resource panel
+    if (ganttRef2.current) ganttRef2.current.scrollLeft = ganttRef.current.scrollLeft;
     requestAnimationFrame(() => { scrollingRef.current = null; });
   }, []);
 
   const handleResourceScroll = useCallback(() => {
     if (!ganttRef2.current || scrollingRef.current === "gantt") return;
     scrollingRef.current = "res";
-    const { scrollTop, scrollLeft } = ganttRef2.current;
-    if (outlineRef2.current) outlineRef2.current.scrollTop = scrollTop;
-    if (headerRef.current) headerRef.current.scrollLeft = scrollLeft;
-    if (ganttRef.current) ganttRef.current.scrollLeft = scrollLeft;
+    // Split mode: sync horizontal scroll to gantt panel
+    if (ganttRef.current) ganttRef.current.scrollLeft = ganttRef2.current.scrollLeft;
     requestAnimationFrame(() => { scrollingRef.current = null; });
   }, []);
 
@@ -2590,13 +2586,15 @@ export default function TurnTamer() {
 
   // ── Drag ──
   const lastDragValRef = useRef(null); // tracks last applied drag value to skip redundant updates
+  const dragPushedUndoRef = useRef(false); // defer pushUndo until an actual change occurs
   const handleMouseMove = useCallback((e) => {
     if (!drag) return;
     const dx = e.clientX - drag.startMouseX;
     if (drag.mode === "move") {
       const newX = snapToDay(drag.origX + dx);
       const dayOffset = Math.round(newX / dayW) - Math.round(drag.origX / dayW);
-      if (dayOffset === lastDragValRef.current) return;
+      if (dayOffset === lastDragValRef.current || dayOffset === 0) return;
+      if (!dragPushedUndoRef.current) { pushUndo(); dragPushedUndoRef.current = true; }
       lastDragValRef.current = dayOffset;
       const newStart = addD(drag.origStart, dayOffset);
       setGroups(prev => prev.map((g, gi) => {
@@ -2611,6 +2609,7 @@ export default function TurnTamer() {
       const newCalW = Math.max(dayW, snapToDay(drag.origCalW + dx) || dayW);
       const calDays = Math.max(1, Math.round(newCalW / dayW));
       if (calDays === lastDragValRef.current) return;
+      if (!dragPushedUndoRef.current) { pushUndo(); dragPushedUndoRef.current = true; }
       lastDragValRef.current = calDays;
       // Convert calendar days back to working days for this resource
       const task = groups[drag.gi].tasks[drag.ti];
@@ -2632,7 +2631,7 @@ export default function TurnTamer() {
         return { ...g, tasks: resolveGroup(updated) };
       }));
     }
-  }, [drag, groups, resolveGroup]);
+  }, [drag, groups, resolveGroup, pushUndo]);
 
   const handleMouseUp = useCallback(() => {
     setDrag(null);
@@ -2649,11 +2648,13 @@ export default function TurnTamer() {
   const startDrag = (e, gi, ti, mode) => {
     if (!isOwner || viewingVersion) return;
     e.stopPropagation();
-    pushUndo();
     lastDragValRef.current = null;
+    dragPushedUndoRef.current = false;
     const t = groups[gi].tasks[ti];
     const v = getResource(t.resource);
     const calW = calendarSpan(t.start, t.dur, v.workDays, v.holidays) * dayW;
+    // Initialize lastDragVal to starting value so no-change drags are ignored
+    if (mode === "resize") lastDragValRef.current = Math.max(1, Math.round(calW / dayW));
     setDrag({ mode, gi, ti, startMouseX: e.clientX, origX: barX(t.start), origCalW: calW, origStart: t.start });
     setSelected({ gi, ti });
     setSelectedProject(false); setSelectedGroup(null);
@@ -2730,10 +2731,6 @@ export default function TurnTamer() {
             const panelH = ganttRef2.current.clientHeight;
             ganttRef2.current.scrollTop = Math.max(0, targetY - panelH / 3);
           }
-          if (outlineRef2.current) {
-            const panelH = outlineRef2.current.clientHeight;
-            outlineRef2.current.scrollTop = Math.max(0, targetY - panelH / 3);
-          }
         }
       }
 
@@ -2753,15 +2750,45 @@ export default function TurnTamer() {
             const panelH = ganttRef.current.clientHeight;
             ganttRef.current.scrollTop = Math.max(0, targetY - panelH / 3);
           }
-          if (outlineRef.current) {
-            const panelH = outlineRef.current.clientHeight;
-            outlineRef.current.scrollTop = Math.max(0, targetY - panelH / 3);
-          }
         }
       }
     }, 0);
     return () => clearTimeout(timer);
   }, [selected, viewMode, resourceRows, rows, groups, collapsed]);
+
+  // ── Horizontal scroll-into-view on selection ──
+  useEffect(() => {
+    const scrollBarIntoView = (ref, x) => {
+      if (!ref.current) return;
+      const sl = ref.current.scrollLeft;
+      const cw = ref.current.clientWidth;
+      // Visible chart area in content coords: [sl + LEFT_W, sl + cw]
+      const visLeft = sl + LEFT_W;
+      const visRight = sl + cw;
+      const contentX = LEFT_W + x;
+      if (contentX < visLeft || contentX > visRight - 50) {
+        ref.current.scrollLeft = Math.max(0, x - (cw - LEFT_W) / 4);
+      }
+    };
+    const timer = setTimeout(() => {
+      if (selected) {
+        const task = groups[selected.gi]?.tasks[selected.ti];
+        if (task) {
+          const x = barX(task.start);
+          scrollBarIntoView(ganttRef, x);
+          if (viewMode === "split") scrollBarIntoView(ganttRef2, x);
+        }
+      } else if (selectedGroup !== null) {
+        const g = groups[selectedGroup];
+        if (g && g.tasks.length > 0) {
+          const earliest = g.tasks.reduce((min, t) => t.start < min ? t.start : min, g.tasks[0].start);
+          const x = barX(earliest);
+          scrollBarIntoView(ganttRef, x);
+        }
+      }
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [selected, selectedGroup, groups, viewMode, dayW]);
 
   // ── Render helpers (used by both single and split views) ──
   const renderTimelineHeader = (ref) => (
@@ -2920,7 +2947,7 @@ export default function TurnTamer() {
               else if (dragTaskSource) { reorderTask(dragTaskSource.gi, dragTaskSource.ti, row.index, collapsed[g.id] ? groups[row.index].tasks.length : 0); setDragTaskSource(null); setDragTaskTarget(null); }
             }}
             onDragEnd={() => { setDragReorderGi(null); setDragOverGi(null); setDragTaskSource(null); setDragTaskTarget(null); }}
-            style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "grab", fontWeight: 600, fontSize: 12, userSelect: "none", background: isGrpSel ? "#e8f0fc" : dragReorderGi === row.index ? "#f0f0f0" : "transparent", borderTop: isDragOver ? "2px solid #2060c0" : "2px solid transparent", borderBottom: isTaskDragOver ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
+            style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "grab", fontWeight: 600, fontSize: 12, userSelect: "none", background: isGrpSel ? "#e8f0fc" : dragReorderGi === row.index ? "#f0f0f0" : "#fff", borderTop: isDragOver ? "2px solid #2060c0" : "2px solid transparent", borderBottom: isTaskDragOver ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
             onClick={() => { setSelectedGroup(row.index); setSelected(null); setSelectedResource(null); setSelectedProject(false); }}
             onDoubleClick={() => toggleGroup(g.id)}>
             <span style={{ fontSize: 11, color: "#bbb", marginRight: 4, cursor: "grab", flexShrink: 0 }}>≡</span>
@@ -2948,7 +2975,7 @@ export default function TurnTamer() {
             if (dragTaskSource) { reorderTask(dragTaskSource.gi, dragTaskSource.ti, gi, ti); setDragTaskSource(null); setDragTaskTarget(null); }
           }}
           onDragEnd={() => { setDragTaskSource(null); setDragTaskTarget(null); }}
-          style={{ height: ROW_H, display: "flex", alignItems: "center", paddingLeft: 28, background: (dragTaskSource && dragTaskSource.gi === gi && dragTaskSource.ti === ti) ? "#f0f0f0" : isSel ? "#e8f0fc" : "transparent", fontSize: 11.5, color: "#444", cursor: "grab", borderTop: isTaskTarget ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
+          style={{ height: ROW_H, display: "flex", alignItems: "center", paddingLeft: 28, background: (dragTaskSource && dragTaskSource.gi === gi && dragTaskSource.ti === ti) ? "#f0f0f0" : isSel ? "#e8f0fc" : "#fff", fontSize: 11.5, color: "#444", cursor: "grab", borderTop: isTaskTarget ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
           onClick={() => { setSelected({ gi, ti }); setSelectedGroup(null); }}>
           <span style={{ color: "#aaa", marginRight: 4, fontSize: 10 }}>•</span>
           <span>{gi + 1}.{ti + 1})  {taskName(t, groups[gi])}</span>
@@ -2959,7 +2986,7 @@ export default function TurnTamer() {
 
   const renderResourceOutline = () => (
     <>
-      <div style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "pointer", fontWeight: 700, fontSize: 12, userSelect: "none", background: selectedProject ? "#e8f0fc" : "transparent", color: "#333" }}
+      <div style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "pointer", fontWeight: 700, fontSize: 12, userSelect: "none", background: selectedProject ? "#e8f0fc" : "#fff", color: "#333" }}
         onClick={() => { setSelectedProject(true); setSelected(null); setSelectedResource(null); }}>
         <span style={{ marginRight: 6, fontSize: 10 }}>◆</span>Project
       </div>
@@ -2975,7 +3002,7 @@ export default function TurnTamer() {
               onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = "move"; if (dragReorderRes) setDragOverRes(row.resource.name); }}
               onDrop={(e) => { e.preventDefault(); if (dragReorderRes) { reorderResource(dragReorderRes, row.resource.name); setDragReorderRes(null); setDragOverRes(null); } }}
               onDragEnd={() => { setDragReorderRes(null); setDragOverRes(null); }}
-              style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "grab", fontWeight: 600, fontSize: 12, userSelect: "none", background: isResSel ? "#e8f0fc" : dragReorderRes === row.resource.name ? "#f0f0f0" : "transparent", borderTop: isDragOver ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
+              style={{ height: ROW_H, display: "flex", alignItems: "center", padding: "0 6px", cursor: "grab", fontWeight: 600, fontSize: 12, userSelect: "none", background: isResSel ? "#e8f0fc" : dragReorderRes === row.resource.name ? "#f0f0f0" : "#fff", borderTop: isDragOver ? "2px solid #2060c0" : "2px solid transparent", boxSizing: "border-box" }}
               onClick={(e) => { if (e.shiftKey) { toggleGroup(key); } else { setSelectedResource(row.resource.name); setSelected(null); setSelectedProject(false); setSelectedGroup(null); } }}
               onDoubleClick={() => toggleGroup(key)}>
               <span style={{ fontSize: 11, color: "#bbb", marginRight: 4, cursor: "grab", flexShrink: 0 }}>≡</span>
@@ -2990,7 +3017,7 @@ export default function TurnTamer() {
         const { task: t, groupIndex: gi, taskIndex: ti } = row;
         const isSel = selected && selected.gi === gi && selected.ti === ti;
         return (
-          <div key={`rt-${gi}-${ti}`} style={{ height: ROW_H, display: "flex", alignItems: "center", paddingLeft: 28, background: isSel ? "#e8f0fc" : "transparent", fontSize: 11.5, color: "#444", cursor: "pointer" }}
+          <div key={`rt-${gi}-${ti}`} style={{ height: ROW_H, display: "flex", alignItems: "center", paddingLeft: 28, background: isSel ? "#e8f0fc" : "#fff", fontSize: 11.5, color: "#444", cursor: "pointer" }}
             onClick={() => { setSelected({ gi, ti }); setSelectedResource(null); setSelectedProject(false); setSelectedGroup(null); }}>
             <span style={{ color: "#aaa", marginRight: 4, fontSize: 10 }}>•</span>
             <span>{taskName(t, groups[gi])}</span>
@@ -3124,21 +3151,21 @@ export default function TurnTamer() {
           /* ── Split View ── */
           <div ref={splitContainerRef} style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
             {/* Top: Gantt */}
-            <div onClickCapture={() => { selectionSourceRef.current = "gantt"; }} style={{ flex: `${splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
-              <div style={{ width: LEFT_W, flexShrink: 0, borderRight: "1px solid #c0c0c0", display: "flex", flexDirection: "column" }}>
-                <div style={{ height: HEADER_H, borderBottom: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa", flexShrink: 0 }}>Title</div>
-                <div style={{ flex: 1, overflowY: "hidden" }} ref={outlineRef}
-                  onWheel={(e) => { if (ganttRef.current) { ganttRef.current.scrollTop += e.deltaY; } }}>
-                  <div style={{ height: ganttHeight }}>{renderGanttOutline()}</div>
+            <div onClickCapture={() => { selectionSourceRef.current = "gantt"; }} style={{ flex: `${splitRatio} 1 0%`, minHeight: 0, overflow: "auto" }}
+              ref={ganttRef} onScroll={handleGanttScroll}
+              onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
+              <div style={{ width: LEFT_W + chartW }}>
+                {/* Sticky header */}
+                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+                  <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa" }}>Title</div>
+                  <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
                 </div>
-              </div>
-              <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
-                <div style={{ height: HEADER_H, borderBottom: "1px solid #c0c0c0", overflow: "hidden", flexShrink: 0, background: "#fafafa" }} ref={headerRef}>
-                  {renderTimelineHeader()}
-                </div>
-                <div style={{ flex: 1, overflow: "auto" }} ref={ganttRef} onScroll={handleGanttScroll}
-                  onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
-                  <div style={{ width: chartW, height: ganttHeight, position: "relative" }} data-bg="1">
+                {/* Body */}
+                <div style={{ display: "flex" }}>
+                  <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 2, background: "#fff", borderRight: "1px solid #c0c0c0" }} ref={outlineRef}>
+                    <div style={{ height: ganttHeight }}>{renderGanttOutline()}</div>
+                  </div>
+                  <div style={{ width: chartW, height: ganttHeight, position: "relative", zIndex: 0 }} data-bg="1">
                     {renderDayGridLines(ganttHeight)}
                     {renderGanttShading(ganttHeight)}
                     {renderGanttBars(rows)}
@@ -3153,59 +3180,63 @@ export default function TurnTamer() {
               <div style={{ width: 30, height: 3, borderRadius: 1.5, background: "#999" }} />
             </div>
             {/* Bottom: Resource */}
-            <div onClickCapture={() => { selectionSourceRef.current = "resource"; }} style={{ flex: `${1 - splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
-              <div style={{ width: LEFT_W, flexShrink: 0, borderRight: "1px solid #c0c0c0", display: "flex", flexDirection: "column" }}>
-                <div style={{ height: 22, borderBottom: "1px solid #c0c0c0", display: "flex", alignItems: "center", padding: "0 8px", fontWeight: 600, color: "#555", background: "#fafafa", flexShrink: 0, fontSize: 11 }}>Resource</div>
-                <div style={{ flex: 1, overflowY: "hidden" }} ref={outlineRef2}
-                  onWheel={(e) => { if (ganttRef2.current) { ganttRef2.current.scrollTop += e.deltaY; } }}>
-                  <div style={{ height: resourceHeight }}>{renderResourceOutline()}</div>
+            <div onClickCapture={() => { selectionSourceRef.current = "resource"; }} style={{ flex: `${1 - splitRatio} 1 0%`, minHeight: 0, overflow: "auto" }}
+              ref={ganttRef2} onScroll={handleResourceScroll}
+              onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
+              <div style={{ width: LEFT_W + chartW }}>
+                {/* Sticky header */}
+                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: 22, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+                  <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "center", padding: "0 8px", fontWeight: 600, color: "#555", background: "#fafafa", fontSize: 11 }}>Resource</div>
+                  <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
                 </div>
-              </div>
-              <div style={{ flex: 1, overflow: "auto" }} ref={ganttRef2} onScroll={handleResourceScroll}
-                onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
-                <div style={{ width: chartW, height: resourceHeight, position: "relative" }} data-bg="1">
-                  {renderDayGridLines(resourceHeight)}
-                  {renderResourceShading(resourceHeight, resourceRows)}
-                  {renderResourceBars(resourceRows)}
+                {/* Body */}
+                <div style={{ display: "flex" }}>
+                  <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 2, background: "#fff", borderRight: "1px solid #c0c0c0" }} ref={outlineRef2}>
+                    <div style={{ height: resourceHeight }}>{renderResourceOutline()}</div>
+                  </div>
+                  <div style={{ width: chartW, height: resourceHeight, position: "relative", zIndex: 0 }} data-bg="1">
+                    {renderDayGridLines(resourceHeight)}
+                    {renderResourceShading(resourceHeight, resourceRows)}
+                    {renderResourceBars(resourceRows)}
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         ) : (
         <>
-        {/* ── Left: Outline ── */}
-        <div style={{ width: LEFT_W, flexShrink: 0, borderRight: "1px solid #c0c0c0", display: "flex", flexDirection: "column" }}>
-          <div style={{ height: HEADER_H, borderBottom: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa", flexShrink: 0 }}>
-            {viewMode === "gantt" ? "Title" : "Resource"}
-          </div>
-          <div style={{ flex: 1, overflowY: "hidden" }} ref={outlineRef}
-            onWheel={(e) => { if (ganttRef.current) { ganttRef.current.scrollTop += e.deltaY; } }}>
-            <div style={{ height: totalHeight }}>
-              {viewMode === "gantt" ? renderGanttOutline() : renderResourceOutline()}
+        {/* ── Single scroll container with sticky outline + header ── */}
+        <div style={{ flex: 1, overflow: "auto" }} ref={ganttRef} onScroll={handleGanttScroll}
+          onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
+          <div style={{ width: LEFT_W + chartW }}>
+            {/* Sticky header row */}
+            <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+              <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa" }}>
+                {viewMode === "gantt" ? "Title" : "Resource"}
+              </div>
+              <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
             </div>
-          </div>
-        </div>
-
-        {/* ── Center: Chart ── */}
-        <div style={{ flex: 1, display: "flex", flexDirection: "column", overflow: "hidden" }}>
-          <div style={{ height: HEADER_H, borderBottom: "1px solid #c0c0c0", overflow: "hidden", flexShrink: 0, background: "#fafafa" }} ref={headerRef}>
-            {renderTimelineHeader()}
-          </div>
-          <div style={{ flex: 1, overflow: "auto" }} ref={ganttRef} onScroll={handleGanttScroll}
-            onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
-            <div style={{ width: chartW, height: totalHeight, position: "relative" }} data-bg="1">
-              {renderDayGridLines(totalHeight)}
-              {viewMode === "gantt" ? (
-                <>
-                  {renderGanttShading(totalHeight)}
-                  {renderGanttBars(rows)}
-                </>
-              ) : (
-                <>
-                  {renderResourceShading(totalHeight, resourceRows)}
-                  {renderResourceBars(resourceRows)}
-                </>
-              )}
+            {/* Body row */}
+            <div style={{ display: "flex" }}>
+              <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 2, background: "#fff", borderRight: "1px solid #c0c0c0" }} ref={outlineRef}>
+                <div style={{ height: totalHeight }}>
+                  {viewMode === "gantt" ? renderGanttOutline() : renderResourceOutline()}
+                </div>
+              </div>
+              <div style={{ width: chartW, height: totalHeight, position: "relative", zIndex: 0 }} data-bg="1">
+                {renderDayGridLines(totalHeight)}
+                {viewMode === "gantt" ? (
+                  <>
+                    {renderGanttShading(totalHeight)}
+                    {renderGanttBars(rows)}
+                  </>
+                ) : (
+                  <>
+                    {renderResourceShading(totalHeight, resourceRows)}
+                    {renderResourceBars(resourceRows)}
+                  </>
+                )}
+              </div>
             </div>
           </div>
         </div>
