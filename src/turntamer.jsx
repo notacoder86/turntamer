@@ -2687,6 +2687,30 @@ export default function TurnTamer() {
   const outlineRef2 = useRef(null); // resource outline in split mode
   const selectionSourceRef = useRef(null); // "gantt" or "resource" — which panel was clicked
 
+  // ── Diagonal scroll: bypass macOS axis-locking ──
+  useEffect(() => {
+    const handler = (e) => {
+      const el = e.currentTarget;
+      if (!el) return;
+      const canScrollX = el.scrollWidth > el.clientWidth;
+      const canScrollY = el.scrollHeight > el.clientHeight;
+      if (canScrollX && canScrollY && e.deltaX !== 0 && e.deltaY !== 0) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaX;
+        el.scrollTop += e.deltaY;
+      }
+    };
+    const refs = [ganttRef, ganttRef2];
+    refs.forEach(ref => {
+      if (ref.current) ref.current.addEventListener("wheel", handler, { passive: false });
+    });
+    return () => {
+      refs.forEach(ref => {
+        if (ref.current) ref.current.removeEventListener("wheel", handler);
+      });
+    };
+  });
+
   // ── Split-view cross-scroll: selecting a task scrolls the OTHER panel to it ──
   useEffect(() => {
     if (viewMode !== "split" || !selected) return;
@@ -3156,9 +3180,10 @@ export default function TurnTamer() {
               onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
               <div style={{ width: LEFT_W + chartW }}>
                 {/* Sticky header */}
-                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, background: "#fafafa" }}>
                   <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa" }}>Title</div>
                   <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
+                  <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: 1, background: "#999", zIndex: 5 }} />
                 </div>
                 {/* Body */}
                 <div style={{ display: "flex" }}>
@@ -3185,9 +3210,10 @@ export default function TurnTamer() {
               onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
               <div style={{ width: LEFT_W + chartW }}>
                 {/* Sticky header */}
-                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: 22, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+                <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: 22, background: "#fafafa" }}>
                   <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "center", padding: "0 8px", fontWeight: 600, color: "#555", background: "#fafafa", fontSize: 11 }}>Resource</div>
                   <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
+                  <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: 1, background: "#999", zIndex: 5 }} />
                 </div>
                 {/* Body */}
                 <div style={{ display: "flex" }}>
@@ -3210,11 +3236,12 @@ export default function TurnTamer() {
           onClick={(e) => { if (e.target === e.currentTarget || e.target.dataset?.bg) clearSelection(); }}>
           <div style={{ width: LEFT_W + chartW }}>
             {/* Sticky header row */}
-            <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, boxShadow: "0 1px 0 #999", background: "#fafafa" }}>
+            <div style={{ position: "sticky", top: 0, zIndex: 3, display: "flex", height: HEADER_H, background: "#fafafa" }}>
               <div style={{ width: LEFT_W, flexShrink: 0, position: "sticky", left: 0, zIndex: 4, borderRight: "1px solid #c0c0c0", display: "flex", alignItems: "flex-end", padding: "0 8px 4px", fontWeight: 600, color: "#555", background: "#fafafa" }}>
                 {viewMode === "gantt" ? "Title" : "Resource"}
               </div>
               <div style={{ width: chartW }}>{renderTimelineHeader()}</div>
+              <div style={{ position: "absolute", bottom: 0, left: 0, right: 0, height: 1, background: "#999", zIndex: 5 }} />
             </div>
             {/* Body row */}
             <div style={{ display: "flex" }}>
