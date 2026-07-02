@@ -393,12 +393,9 @@ function MiniCalendar({ value, onChange }) {
 // ── Sidebar ──
 function Sidebar({ task, group, gi, ti, onUpdate, onExpandAll, onCollapseAll, resources, getResource }) {
   if (!task) {
-    const btnStyle = { width: "100%", padding: "7px 0", fontSize: 11, fontWeight: 500, border: "1px solid #ccc", borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555" };
     return (
       <div style={{ width: RIGHT_W, flexShrink: 0, borderLeft: "1px solid #c0c0c0", background: "#fafafa", display: "flex", flexDirection: "column", alignItems: "center", padding: 20, gap: 8 }}>
         <span style={{ color: "#aaa", fontSize: 12, textAlign: "center", marginBottom: 12 }}>Select a task to view its properties</span>
-        <button style={btnStyle} onClick={onExpandAll}>▼ Expand All Groups</button>
-        <button style={btnStyle} onClick={onCollapseAll}>▶ Collapse All Groups</button>
       </div>
     );
   }
@@ -602,8 +599,6 @@ function ResourceSidebar({ resource, onUpdate, onRename, onAdd, onExpandAll, onC
       <div style={{ width: RIGHT_W, flexShrink: 0, borderLeft: "1px solid #c0c0c0", background: "#fafafa", display: "flex", flexDirection: "column", alignItems: "center", padding: 20, gap: 8 }}>
         <span style={{ color: "#aaa", fontSize: 12, textAlign: "center", marginBottom: 12 }}>Select a resource to edit its properties</span>
         <button style={btnStyle} onClick={onAdd}>+ Add Resource</button>
-        <button style={btnStyle} onClick={onExpandAll}>▼ Expand All Groups</button>
-        <button style={btnStyle} onClick={onCollapseAll}>▶ Collapse All Groups</button>
       </div>
     );
   }
@@ -2548,6 +2543,8 @@ export default function TurnTamer() {
     return arr;
   }, [rangeStart, totalDays, dayW]);
 
+  const todayKey = dateKey(new Date());
+
   const weeks = useMemo(() => {
     const w = [];
     let i = 0;
@@ -2675,10 +2672,17 @@ export default function TurnTamer() {
       const ratio = Math.max(0.15, Math.min(0.85, (e.clientY - rect.top) / rect.height));
       setSplitRatio(ratio);
     };
+    const onTouchMove = (e) => { if (e.touches && e.touches[0]) onMove(e.touches[0]); };
     const onUp = () => setSplitDrag(null);
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
-    return () => { window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp); };
+    window.addEventListener("touchmove", onTouchMove);
+    window.addEventListener("touchend", onUp);
+    window.addEventListener("touchcancel", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove); window.removeEventListener("mouseup", onUp);
+      window.removeEventListener("touchmove", onTouchMove); window.removeEventListener("touchend", onUp); window.removeEventListener("touchcancel", onUp);
+    };
   }, [splitDrag]);
 
   const totalHeight = (activeRows.length + (viewMode === "resource" ? 1 : 0)) * ROW_H;
@@ -2810,7 +2814,7 @@ export default function TurnTamer() {
       </div>
       <div style={{ height: DAY_HEADER_H, position: "relative" }}>
         {days.map((d, i) => (
-          <div key={i} style={{ position: "absolute", left: d.x, width: dayW, height: DAY_HEADER_H, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: d.weekend ? "#aaa" : "#666", borderRight: "1px solid #e8e8e8", boxSizing: "border-box", background: d.weekend ? "#f4f4f4" : "transparent" }}>
+          <div key={i} style={{ position: "absolute", left: d.x, width: dayW, height: DAY_HEADER_H, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: dateKey(d.date) === todayKey ? "#3a6ea5" : d.weekend ? "#aaa" : "#666", fontWeight: dateKey(d.date) === todayKey ? 600 : 400, borderRight: "1px solid #e8e8e8", boxSizing: "border-box", background: dateKey(d.date) === todayKey ? "#ddebf7" : d.weekend ? "#f4f4f4" : "transparent" }}>
             {dayAbbr[d.date.getDay()]} {d.date.getDate()}
           </div>
         ))}
@@ -2831,6 +2835,9 @@ export default function TurnTamer() {
           <div key={`gh-${i}`} data-bg="1" style={{ position: "absolute", left: d.x, top: 0, width: dayW, height: h, background: isFull ? "rgba(224, 96, 96, 0.12)" : "repeating-linear-gradient(45deg, rgba(224,96,96,0.1), rgba(224,96,96,0.1) 3px, rgba(224,96,96,0.03) 3px, rgba(224,96,96,0.03) 6px)", zIndex: 0 }} />
         );
       }).filter(Boolean)}
+      {days.filter(d => dateKey(d.date) === todayKey).map((d) => (
+        <div key="today" data-bg="1" style={{ position: "absolute", left: d.x, top: 0, width: dayW, height: h, background: "rgba(91, 155, 213, 0.14)", zIndex: 0 }} />
+      ))}
     </>
   );
 
@@ -2861,6 +2868,12 @@ export default function TurnTamer() {
         });
         ri += count;
       }
+    }
+    const todayDay = days.find(d => dateKey(d.date) === todayKey);
+    if (todayDay) {
+      bands.push(
+        <div key="today" data-bg="1" style={{ position: "absolute", left: todayDay.x, top: 0, width: dayW, height: h, background: "rgba(91, 155, 213, 0.14)", zIndex: 0 }} />
+      );
     }
     return bands;
   };
@@ -3089,6 +3102,10 @@ export default function TurnTamer() {
           }}>Save Version</button>
         )}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ display: "flex", borderRadius: 4, overflow: "hidden", border: "1px solid #ccc", background: "#fff" }}>
+            <button onClick={expandAll} style={{ padding: "4px 10px", fontSize: 11, fontWeight: 500, border: "none", borderRight: "1px solid #e8e8e8", background: "transparent", cursor: "pointer", color: "#555" }}>▼ Expand all</button>
+            <button onClick={collapseAll} style={{ padding: "4px 10px", fontSize: 11, fontWeight: 500, border: "none", background: "transparent", cursor: "pointer", color: "#555" }}>▶ Collapse all</button>
+          </div>
           <div style={{ display: "flex", alignItems: "center", border: "1px solid #ccc", borderRadius: 4, background: "#fff", overflow: "hidden" }}>
             <button onClick={() => setZoom(z => Math.max(10, Math.round((Number(z) || 100) / 1.1)))} style={{
               width: 22, height: 22, border: "none", borderRight: "1px solid #e8e8e8",
@@ -3183,11 +3200,14 @@ export default function TurnTamer() {
                 </div>
               </div>
             </div>
-            {/* Draggable divider */}
+            {/* Draggable divider — 21px hit area (visual bar stays 5px via negative margins) for touch */}
             <div
               onMouseDown={(e) => { e.preventDefault(); setSplitDrag(true); }}
-              style={{ height: 5, flexShrink: 0, cursor: "row-resize", background: "#d0d0d0", display: "flex", alignItems: "center", justifyContent: "center" }}>
-              <div style={{ width: 30, height: 3, borderRadius: 1.5, background: "#999" }} />
+              onTouchStart={() => setSplitDrag(true)}
+              style={{ height: 21, margin: "-8px 0", flexShrink: 0, cursor: "row-resize", display: "flex", alignItems: "center", touchAction: "none", position: "relative", zIndex: 5 }}>
+              <div style={{ height: 5, width: "100%", background: "#d0d0d0", display: "flex", alignItems: "center", justifyContent: "center" }}>
+                <div style={{ width: 30, height: 3, borderRadius: 1.5, background: "#999" }} />
+              </div>
             </div>
             {/* Bottom: Resource */}
             <div onClickCapture={() => { selectionSourceRef.current = "resource"; }} style={{ flex: `${1 - splitRatio} 1 0%`, display: "flex", minHeight: 0 }}>
@@ -3250,9 +3270,10 @@ export default function TurnTamer() {
         )}
         </div>
 
-        {/* ── Right: Sidebar ── */}
+        {/* ── Right: Sidebar (owner only; History panel available to all users) ── */}
+        {(isOwner || showVersions) && (
         <div style={{ position: "relative", flexShrink: 0 }}>
-        {(!isOwner || viewingVersion) && !showVersions && <div style={{ position: "absolute", inset: 0, zIndex: 10, cursor: "default" }} />}
+        {viewingVersion && !showVersions && <div style={{ position: "absolute", inset: 0, zIndex: 10, cursor: "default" }} />}
         {showVersions ? (
           <div style={{ width: RIGHT_W, flexShrink: 0, borderLeft: "1px solid #c0c0c0", background: "#fafafa", overflowY: "auto", fontSize: 12, display: "flex", flexDirection: "column" }}>
             <div style={{ padding: 12, borderBottom: "1px solid #ddd" }}>
@@ -3355,6 +3376,7 @@ export default function TurnTamer() {
           <ResourceSidebar resource={null} onUpdate={updateResource} onRename={renameResource} onAdd={addResource} onExpandAll={expandAll} onCollapseAll={collapseAll} onApplyRule={applySchedulingRule} />
         )}
         </div>
+        )}
       </div>
       {showImport && <ImportDialog onImport={handleImport} onClose={() => setShowImport(false)} />}
       {showAddGroup && <AddGroupDialog onAdd={(row) => { handleImport([row]); setShowAddGroup(false); }} onClose={() => setShowAddGroup(false)} />}
