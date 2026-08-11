@@ -1270,18 +1270,38 @@ function diffResourceTasks(resourceName, oldGroups, newGroups, getResourceFromLi
     }
   });
 
-  // Changed: in both, check for differences
+  // Changed: in both, check for differences (name can't differ here — it's part of the key)
   newTasks.forEach(nt => {
     const ot = oldMap[nt.key];
     if (!ot) return;
-    const diffs = [];
-    if (ot.task !== nt.task) diffs.push("Task name changed");
-    if (ot.start !== nt.start || ot.dur !== nt.dur) diffs.push("Dates changed");
-    if (diffs.length > 0) {
-      changes.push({ ...nt, change: "changed", changeDetails: diffs.join(", ") });
+    if (ot.start !== nt.start || ot.dur !== nt.dur) {
+      changes.push({ ...nt, change: "changed", changeDetails: "Dates changed" });
     }
   });
 
+  // Rename detection: pair an added + deleted task at the same address.
+  // Prefer an exact date match; otherwise pair only when that address has exactly
+  // one added and one deleted (unambiguous). Anything else stays added/deleted.
+  const addedList = changes.filter(c => c.change === "added");
+  const deletedList = changes.filter(c => c.change === "deleted");
+  const paired = new Set();
+  const renames = [];
+  addedList.forEach(a => {
+    const cands = deletedList.filter(d => d.address === a.address && !paired.has(d.key));
+    let match = cands.find(d => d.start === a.start && d.dur === a.dur);
+    if (!match && cands.length === 1 && addedList.filter(x => x.address === a.address).length === 1) {
+      match = cands[0];
+    }
+    if (!match) return;
+    paired.add(a.key);
+    paired.add(match.key);
+    const details = [`Renamed from "${match.task}"`];
+    if (match.start !== a.start || match.dur !== a.dur) details.push("Dates changed");
+    renames.push({ ...a, change: "renamed", changeDetails: details.join(", ") });
+  });
+  if (renames.length > 0) {
+    return changes.filter(c => !paired.has(c.key)).concat(renames);
+  }
   return changes;
 }
 
@@ -1346,12 +1366,32 @@ function ReportDialog({ groups, resources, getResource, saveVersion, versionList
   };
 
   const pillStyle = (type) => {
-    const colors = { added: "#22863a", deleted: "#cb2431", changed: "#b08800" };
-    const bgs = { added: "#dcffe4", deleted: "#ffeef0", changed: "#fff8c5" };
+    const colors = { added: "#22863a", deleted: "#cb2431", changed: "#b08800", renamed: "#6f42c1" };
+    const bgs = { added: "#dcffe4", deleted: "#ffeef0", changed: "#fff8c5", renamed: "#f5f0ff" };
     return `display:inline-block;padding:1px 6px;border-radius:8px;font-size:9px;font-weight:600;color:${colors[type] || "#555"};background:${bgs[type] || "#eee"};margin-left:4px;`;
   };
 
-  const buildReportHTML = (resourceName, versionLabel, versionTimestamp) => {
+  const REPORT_STYLES = `<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 11px; color: #333; margin: 24px; }
+  h1 { font-size: 20px; font-weight: 700; margin: 0 0 2px; }
+  h2 { font-size: 14px; font-weight: 500; color: #555; margin: 0 0 2px; display: flex; align-items: center; gap: 6px; }
+  .version { font-size: 10px; color: #999; margin: 0 0 16px; }
+  .version .vnum { font-style: italic; font-size: 9px; color: #aaa; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+  table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
+  th { text-align: left; padding: 5px 8px; border-bottom: 2px solid #333; font-size: 10px; text-transform: uppercase; color: #666; white-space: nowrap; }
+  td { padding: 4px 8px; border-bottom: 1px solid #ddd; font-size: 11px; }
+  td.notes { width: 100%; }
+  tr:nth-child(even) { background: #f9f9f9; }
+  .report-page { break-after: page; page-break-after: always; }
+  .report-page:last-child { break-after: auto; page-break-after: auto; }
+  @media print {
+    body { margin: 12px; }
+    table { width: 100%; }
+  }
+</style>`;
+
+  const buildReportBody = (resourceName, versionLabel, versionTimestamp) => {
     const resource = resources.find(v => v.name === resourceName);
     const data = gatherResourceReport(resourceName, groups, getResource);
     const changes = getChangesForResource(resourceName);
@@ -1366,40 +1406,21 @@ function ReportDialog({ groups, resources, getResource, saveVersion, versionList
 <table>
   <thead><tr><th>Address</th><th>Task</th><th style="width:100%">Notes</th></tr></thead>
   <tbody>${changes.map((c, i) => {
-    const pillText = c.change === "changed" ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
+    const pillText = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
     const pill = `<span style="${pillStyle(c.change)}">${escapeHtml(pillText)}</span>`;
     return `<tr style="background:${i % 2 ? "#f9f9f9" : "transparent"}"><td style="white-space:nowrap;padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px">${escapeHtml(c.address)}</td><td style="white-space:nowrap;padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px">${escapeHtml(c.task)}</td><td style="padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px;width:100%">${pill}</td></tr>`;
   }).join("")}</tbody>
 </table>`;
     }
 
-    return `<!DOCTYPE html><html><head><title>${escapeHtml(resourceName)} \u2014 Turnover Schedule</title>
-<style>
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; font-size: 11px; color: #333; margin: 24px; }
-  h1 { font-size: 20px; font-weight: 700; margin: 0 0 2px; }
-  h2 { font-size: 14px; font-weight: 500; color: #555; margin: 0 0 2px; display: flex; align-items: center; gap: 6px; }
-  .version { font-size: 10px; color: #999; margin: 0 0 16px; }
-  .version .vnum { font-style: italic; font-size: 9px; color: #aaa; }
-  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
-  table { border-collapse: collapse; width: 100%; margin-bottom: 8px; }
-  th { text-align: left; padding: 5px 8px; border-bottom: 2px solid #333; font-size: 10px; text-transform: uppercase; color: #666; white-space: nowrap; }
-  td { padding: 4px 8px; border-bottom: 1px solid #ddd; font-size: 11px; }
-  td.notes { width: 100%; }
-  tr:nth-child(even) { background: #f9f9f9; }
-  @media print {
-    body { margin: 12px; }
-    table { width: 100%; }
-  }
-</style></head><body>
-<h1>BeaverPads turnover jobs</h1>
+    return `<h1>BeaverPads turnover jobs</h1>
 <h2><span class="swatch" style="background:${resource?.color || '#ccc'}"></span>${escapeHtml(resourceName)}</h2>
 <div class="version">${escapeHtml(tsDisplay)} <span class="vnum">${escapeHtml(versionLabel)}</span></div>
 <table>
   <thead><tr><th>#</th><th>Address (beds/baths) tenancy</th><th>Task</th><th>Start</th><th>End</th><th style="width:100%">Notes</th></tr></thead>
   <tbody>${data.map(r => `<tr><td style="white-space:nowrap">${escapeHtml(r.taskNum)}</td><td style="white-space:nowrap;padding-right:14px">${escapeHtml(r.address)}</td><td style="white-space:nowrap">${escapeHtml(r.task)}</td><td style="white-space:nowrap">${escapeHtml(r.start)}</td><td style="white-space:nowrap">${escapeHtml(r.end)}</td><td class="notes"></td></tr>`).join("")}</tbody>
 </table>
-${changesHTML}
-</body></html>`;
+${changesHTML}`;
   };
 
   const handlePrintAll = () => {
@@ -1409,15 +1430,18 @@ ${changesHTML}
     const label = versionName || "Draft";
 
     const resourceList = resourcesWithTasks.filter(v => checkedResources.has(v.name));
-    resourceList.forEach((v, i) => {
-      setTimeout(() => {
-        const w = window.open("", "_blank", "width=800,height=600");
-        if (!w) return;
-        w.document.write(buildReportHTML(v.name, label, timestamp));
-        w.document.close();
-        setTimeout(() => w.print(), 300);
-      }, i * 600);
-    });
+    if (resourceList.length === 0) return;
+    const bodies = resourceList
+      .map(v => `<div class="report-page">${buildReportBody(v.name, label, timestamp)}</div>`)
+      .join("");
+    const title = resourceList.length === 1
+      ? `${resourceList[0].name} \u2014 Turnover Schedule`
+      : `Turnover Schedule \u2014 ${resourceList.length} reports`;
+    const w = window.open("", "_blank", "width=800,height=600");
+    if (!w) return;
+    w.document.write(`<!DOCTYPE html><html><head><title>${escapeHtml(title)}</title>${REPORT_STYLES}</head><body>${bodies}</body></html>`);
+    w.document.close();
+    setTimeout(() => w.print(), 300);
   };
 
   const handleCSV = () => {
@@ -1529,7 +1553,7 @@ ${changesHTML}
                   const info = getCompareInfo(previewResource);
                   if (changes.length === 0 || !info) return null;
                   const compareTs = new Date(info.timestamp).toLocaleString();
-                  const pillColors = { added: { bg: "#dcffe4", fg: "#22863a" }, deleted: { bg: "#ffeef0", fg: "#cb2431" }, changed: { bg: "#fff8c5", fg: "#b08800" } };
+                  const pillColors = { added: { bg: "#dcffe4", fg: "#22863a" }, deleted: { bg: "#ffeef0", fg: "#cb2431" }, changed: { bg: "#fff8c5", fg: "#b08800" }, renamed: { bg: "#f5f0ff", fg: "#6f42c1" } };
                   return (
                     <div style={{ padding: "8px 0" }}>
                       <div style={{ padding: "4px 6px", marginBottom: 4 }}>
@@ -1547,7 +1571,7 @@ ${changesHTML}
                         <tbody>
                           {changes.map((c, i) => {
                             const pc = pillColors[c.change] || { bg: "#eee", fg: "#555" };
-                            const pillText = c.change === "changed" ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
+                            const pillText = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
                             return (
                               <tr key={i} style={{ background: i % 2 === 0 ? "transparent" : "#f9f9f9" }}>
                                 <td style={s.td}>{c.address}</td>
@@ -1609,6 +1633,8 @@ export default function TurnTamer() {
   const snapToDay = (x) => Math.round(x / dayW) * dayW;
   const [splitRatio, setSplitRatio] = useState(0.5); // 0–1, top pane fraction
   const [splitDrag, setSplitDrag] = useState(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
   const [showImport, setShowImport] = useState(false);
   const [showAddGroup, setShowAddGroup] = useState(false);
   const [showReport, setShowReport] = useState(false);
@@ -2270,6 +2296,7 @@ export default function TurnTamer() {
     if (mod && e.key === "z" && !e.shiftKey && !inField && isOwner && !viewingVersion) { e.preventDefault(); undo(); }
     if (mod && e.key === "z" && e.shiftKey && !inField && isOwner && !viewingVersion) { e.preventDefault(); redo(); }
     if (mod && e.key === "y" && !inField && isOwner && !viewingVersion) { e.preventDefault(); redo(); }
+    if (mod && e.key === "f" && !inField && viewMode !== "resource") { e.preventDefault(); setFindOpen(true); }
 
     // Copy selected task
     if (mod && e.key === "c" && !inField && selected && isOwner && !viewingVersion) {
@@ -2311,7 +2338,7 @@ export default function TurnTamer() {
         }
       }
     }
-  }, [undo, redo, deleteSelected, selected, selectedGroup, selectedResource, groups, resolveGroup, pushUndo, isOwner]);
+  }, [undo, redo, deleteSelected, selected, selectedGroup, selectedResource, groups, resolveGroup, pushUndo, isOwner, viewMode]);
 
   // ── Task Template ──
   // The template is stored as state (initialized from DEFAULT_TASK_TEMPLATE) so that
@@ -2585,6 +2612,73 @@ export default function TurnTamer() {
   const toggleGroup = (id) => setCollapsed(c => ({ ...c, [id]: !c[id] }));
   const barX = (date) => diffD(rangeStart, date) * dayW;
 
+  // ── Find (Cmd+F): matches group address/abbrev only, never task names ──
+  const findMatches = useMemo(() => {
+    const q = findQuery.trim().toLowerCase();
+    if (!q) return [];
+    return groups.map((g, i) => ({ g, index: i }))
+      .filter(({ g }) => `${g.address} ${g.abbrev || ""}`.toLowerCase().includes(q));
+  }, [groups, findQuery]);
+
+  const findCycleRef = useRef(0);
+  const jumpToFind = useCallback(() => {
+    if (findMatches.length === 0) return;
+    const m = findMatches[findCycleRef.current % findMatches.length];
+    findCycleRef.current += 1;
+    setSelectedGroup(m.index); setSelected(null); setSelectedResource(null); setSelectedProject(false);
+    const rowIdx = rows.findIndex(r => r.type === "group" && r.index === m.index);
+    const span = groupSpans[m.g.id];
+    if (ganttRef.current) {
+      if (rowIdx >= 0) ganttRef.current.scrollTop = Math.max(0, rowIdx * ROW_H - 8);
+      if (span && span.start) ganttRef.current.scrollLeft = Math.max(0, barX(span.start) - dayW);
+    }
+  }, [findMatches, rows, groupSpans, dayW, rangeStart]);
+
+  // ── Jump view to today (initial load + clicking the today header cell) ──
+  const jumpToToday = useCallback(() => {
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const dayIdx = diffD(rangeStart, today);
+    if (dayIdx < 0 || dayIdx >= totalDays) return;
+    const taskOverlaps = (t) => {
+      if (!t || !t.start) return false;
+      const v = getResource(t.resource);
+      if (v.milestone) return dateKey(t.start) === dateKey(today);
+      const span = calendarSpan(t.start, t.dur, v.workDays, v.holidays);
+      return t.start <= today && today < addD(t.start, span);
+    };
+    const rowOverlaps = (row) => {
+      if (row.type === "group") {
+        const span = groupSpans[row.group.id];
+        return !!(span && span.start && span.start <= today && today < span.end);
+      }
+      if (row.type === "resGroup") return false;
+      return taskOverlaps(row.task);
+    };
+    const applyPane = (ref, rowsData, offsetRows) => {
+      if (!ref.current) return;
+      ref.current.scrollLeft = dayIdx * dayW;
+      let idx = rowsData.findIndex(rowOverlaps);
+      if (idx > 0 && (rowsData[idx - 1].type === "group" || rowsData[idx - 1].type === "resGroup")) idx -= 1;
+      if (idx >= 0) ref.current.scrollTop = (idx + offsetRows) * ROW_H;
+    };
+    if (viewMode === "split") {
+      applyPane(ganttRef, rows, 0);
+      applyPane(ganttRef2, resourceRows, 1);
+    } else if (viewMode === "resource") {
+      applyPane(ganttRef, resourceRows, 1);
+    } else {
+      applyPane(ganttRef, rows, 0);
+    }
+  }, [rangeStart, totalDays, dayW, viewMode, rows, resourceRows, groupSpans, getResource]);
+
+  const didInitJumpRef = useRef(false);
+  useEffect(() => {
+    if (!storageLoaded || didInitJumpRef.current) return;
+    didInitJumpRef.current = true;
+    const t = setTimeout(() => jumpToToday(), 50);
+    return () => clearTimeout(t);
+  }, [storageLoaded, jumpToToday]);
+
   // ── Drag ──
   const lastDragValRef = useRef(null); // tracks last applied drag value to skip redundant updates
   const dragPushedUndoRef = useRef(false); // defer pushUndo until an actual change occurs
@@ -2814,7 +2908,7 @@ export default function TurnTamer() {
       </div>
       <div style={{ height: DAY_HEADER_H, position: "relative" }}>
         {days.map((d, i) => (
-          <div key={i} style={{ position: "absolute", left: d.x, width: dayW, height: DAY_HEADER_H, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: dateKey(d.date) === todayKey ? "#3a6ea5" : d.weekend ? "#aaa" : "#666", fontWeight: dateKey(d.date) === todayKey ? 600 : 400, borderRight: "1px solid #e8e8e8", boxSizing: "border-box", background: dateKey(d.date) === todayKey ? "#ddebf7" : d.weekend ? "#f4f4f4" : "transparent" }}>
+          <div key={i} onClick={dateKey(d.date) === todayKey ? jumpToToday : undefined} title={dateKey(d.date) === todayKey ? "Jump to today" : undefined} style={{ position: "absolute", left: d.x, width: dayW, height: DAY_HEADER_H, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 10, color: dateKey(d.date) === todayKey ? "#3a6ea5" : d.weekend ? "#aaa" : "#666", fontWeight: dateKey(d.date) === todayKey ? 600 : 400, cursor: dateKey(d.date) === todayKey ? "pointer" : "default", borderRight: "1px solid #e8e8e8", boxSizing: "border-box", background: dateKey(d.date) === todayKey ? "#ddebf7" : d.weekend ? "#f4f4f4" : "transparent" }}>
             {dayAbbr[d.date.getDay()]} {d.date.getDate()}
           </div>
         ))}
@@ -3057,7 +3151,7 @@ export default function TurnTamer() {
   return (
     <div ref={rootRef} tabIndex={0} onKeyDown={handleKeyDown}
       onClick={(e) => { if (e.target.tagName !== "INPUT" && e.target.tagName !== "SELECT") rootRef.current?.focus(); }}
-      style={{ height: "100vh", display: "flex", flexDirection: "column", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", fontSize: 12, color: "#333", background: "#fff", overflow: "hidden", userSelect: (drag || splitDrag) ? "none" : "auto", outline: "none" }}>
+      style={{ height: "100vh", display: "flex", flexDirection: "column", position: "relative", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif", fontSize: 12, color: "#333", background: "#fff", overflow: "hidden", userSelect: (drag || splitDrag) ? "none" : "auto", outline: "none" }}>
       {/* Toolbar */}
       <div style={{ height: 36, background: "#f5f5f5", borderBottom: "1px solid #d0d0d0", display: "flex", alignItems: "center", padding: "0 12px", gap: 12, flexShrink: 0 }}>
         <span style={{ fontWeight: 600, fontSize: 14, color: "#555" }}>TT</span>
@@ -3154,6 +3248,27 @@ export default function TurnTamer() {
           ))}
         </div>
       </div>
+
+      {/* Find box (Cmd+F) — matches group address/abbrev only */}
+      {findOpen && (
+        <div style={{ position: "absolute", top: 42, right: 16, zIndex: 60, background: "#fff", border: "1px solid #bbb", borderRadius: 6, boxShadow: "0 4px 16px rgba(0,0,0,0.15)", padding: "6px 8px", display: "flex", alignItems: "center", gap: 8 }}>
+          <input
+            autoFocus
+            value={findQuery}
+            placeholder="Find turn by address…"
+            onChange={(e) => { setFindQuery(e.target.value); findCycleRef.current = 0; }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); jumpToFind(); }
+              if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setFindOpen(false); setFindQuery(""); findCycleRef.current = 0; }
+            }}
+            style={{ width: 170, fontSize: 12, padding: "4px 6px", border: "1px solid #ccc", borderRadius: 4, outline: "none" }}
+          />
+          <span style={{ fontSize: 10, color: "#888", whiteSpace: "nowrap" }}>
+            {findQuery.trim() ? `${findMatches.length} match${findMatches.length === 1 ? "" : "es"}` : ""}
+          </span>
+          <button onClick={() => { setFindOpen(false); setFindQuery(""); findCycleRef.current = 0; }} style={{ border: "none", background: "transparent", cursor: "pointer", color: "#888", fontSize: 12, padding: 0 }}>✕</button>
+        </div>
+      )}
 
       {/* Version preview banner */}
       {viewingVersion && (
