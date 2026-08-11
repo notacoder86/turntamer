@@ -1444,6 +1444,95 @@ ${changesHTML}`;
     setTimeout(() => w.print(), 300);
   };
 
+  const handleExcel = async () => {
+    // Same version behavior as PDF: the export is stamped with a saved version label
+    const versionName = saveVersion ? saveVersion() : null;
+    const timestamp = new Date().toISOString();
+    const label = versionName || "Draft";
+    const resourceList = resourcesWithTasks.filter(v => checkedResources.has(v.name));
+    if (resourceList.length === 0) return;
+
+    let ExcelJS;
+    try {
+      ExcelJS = (await import("exceljs")).default;
+    } catch (e) {
+      console.error("exceljs not available:", e);
+      alert("Excel export requires the exceljs package. Run `npm install exceljs` in the project and redeploy.");
+      return;
+    }
+
+    const toARGB = (hex) => {
+      const raw = (hex || "#888888").replace("#", "");
+      const full = raw.length === 3 ? raw.split("").map(ch => ch + ch).join("") : raw;
+      return ("FF" + full.toUpperCase()).slice(0, 8);
+    };
+
+    const wb = new ExcelJS.Workbook();
+    const tsDisplay = new Date(timestamp).toLocaleString();
+    const usedNames = new Set();
+    const pillFg = { added: "FF22863A", deleted: "FFCB2431", changed: "FFB08800", renamed: "FF6F42C1" };
+
+    resourceList.forEach(v => {
+      let sheetName = v.name.replace(/[\[\]:*?/\\]/g, "-").slice(0, 31) || "Sheet";
+      while (usedNames.has(sheetName)) sheetName = sheetName.slice(0, 28) + "~" + usedNames.size;
+      usedNames.add(sheetName);
+      const ws = wb.addWorksheet(sheetName);
+      ws.columns = [{ width: 5 }, { width: 36 }, { width: 24 }, { width: 12 }, { width: 12 }, { width: 32 }];
+
+      const titleRow = ws.addRow(["BeaverPads turnover jobs"]);
+      titleRow.font = { bold: true, size: 15 };
+      const nameRow = ws.addRow([""]);
+      nameRow.getCell(1).value = { richText: [
+        { text: "\u25A0 ", font: { color: { argb: toARGB(v.color) }, size: 12 } },
+        { text: v.name, font: { bold: true, size: 12 } },
+      ] };
+      const verRow = ws.addRow([`${tsDisplay}  ${label}`]);
+      verRow.font = { size: 9, color: { argb: "FF999999" } };
+      ws.addRow([]);
+
+      const header = ws.addRow(["#", "Address (beds/baths) tenancy", "Task", "Start", "End", "Notes"]);
+      header.font = { bold: true, size: 9, color: { argb: "FF666666" } };
+      header.eachCell(c => { c.border = { bottom: { style: "medium", color: { argb: "FF333333" } } }; });
+
+      const data = gatherResourceReport(v.name, groups, getResource);
+      data.forEach((r, i) => {
+        const row = ws.addRow([r.taskNum, r.address, r.task, r.start, r.end, ""]);
+        if (i % 2 === 1) row.eachCell({ includeEmpty: true }, c => { c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF9F9F9" } }; });
+        row.eachCell({ includeEmpty: true }, c => { c.border = { bottom: { style: "thin", color: { argb: "FFDDDDDD" } } }; });
+      });
+
+      const changes = getChangesForResource(v.name);
+      const compareInfo = getCompareInfo(v.name);
+      if (changes.length > 0 && compareInfo) {
+        ws.addRow([]);
+        const chTitle = ws.addRow([`Changes since ${new Date(compareInfo.timestamp).toLocaleString()}  ${compareInfo.name || ""}`]);
+        chTitle.font = { bold: true, size: 11 };
+        const chHeader = ws.addRow(["", "Address", "Task", "", "", "Notes"]);
+        chHeader.font = { bold: true, size: 9, color: { argb: "FF666666" } };
+        chHeader.eachCell(c => { c.border = { bottom: { style: "medium", color: { argb: "FF333333" } } }; });
+        changes.forEach(c => {
+          const text = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
+          const row = ws.addRow(["", c.address, c.task, "", "", text]);
+          row.getCell(6).font = { color: { argb: pillFg[c.change] || "FF555555" }, bold: true, size: 9 };
+          row.eachCell({ includeEmpty: true }, cell => { cell.border = { bottom: { style: "thin", color: { argb: "FFDDDDDD" } } }; });
+        });
+      }
+    });
+
+    const buf = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const safe = (s) => s.replace(/[/\\:*?"<>|]/g, "-");
+    a.href = url;
+    a.download = resourceList.length === 1 ? `${safe(resourceList[0].name)} turnover ${dateStr}.xlsx` : `Turnover reports ${dateStr}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  };
+
   const handleCSV = () => {
     const csv = gatherResourceReportCSV(previewResource, groups, getResource);
     const blob = new Blob([csv], { type: "text/csv" });
@@ -1605,6 +1694,11 @@ ${changesHTML}`;
           {checkedResources.size > 0 && (
             <button style={s.btnPrimary} onClick={handlePrintAll}>
               Save PDF{checkedResources.size > 1 ? ` (${checkedResources.size})` : ""}
+            </button>
+          )}
+          {checkedResources.size > 0 && (
+            <button style={s.btnPrimary} onClick={handleExcel}>
+              Save Excel{checkedResources.size > 1 ? ` (${checkedResources.size})` : ""}
             </button>
           )}
         </div>
@@ -2673,11 +2767,19 @@ export default function TurnTamer() {
 
   const didInitJumpRef = useRef(false);
   useEffect(() => {
-    if (!storageLoaded || didInitJumpRef.current) return;
+    // Wait for real data (an early load can complete empty before auth resolves),
+    // then retry briefly until the chart container is actually laid out.
+    if (!storageLoaded || didInitJumpRef.current || groups.length === 0) return;
     didInitJumpRef.current = true;
-    const t = setTimeout(() => jumpToToday(), 50);
-    return () => clearTimeout(t);
-  }, [storageLoaded, jumpToToday]);
+    let tries = 0;
+    let timer = null;
+    const attempt = () => {
+      if (ganttRef.current && ganttRef.current.clientWidth > 0) { jumpToToday(); return; }
+      if (tries++ < 10) timer = setTimeout(attempt, 100);
+    };
+    timer = setTimeout(attempt, 50);
+    return () => { if (timer) clearTimeout(timer); };
+  }, [storageLoaded, groups, jumpToToday]);
 
   // ── Drag ──
   const lastDragValRef = useRef(null); // tracks last applied drag value to skip redundant updates
