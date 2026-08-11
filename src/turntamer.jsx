@@ -1189,13 +1189,13 @@ function AddGroupDialog({ onAdd, onClose }) {
 }
 
 // ── Report Data Gathering (shared by PDF/CSV) ──
-function gatherResourceReport(resourceName, groups, getResource) {
-  const fmtReportDate = (dt) => {
-    const days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
-    const mons = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
-    return `${days[dt.getDay()]}, ${mons[dt.getMonth()]} ${dt.getDate()}`;
-  };
+const fmtReportDate = (dt) => {
+  const days = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+  const mons = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  return `${days[dt.getDay()]}, ${mons[dt.getMonth()]} ${dt.getDate()}`;
+};
 
+function gatherResourceReport(resourceName, groups, getResource) {
   const rows = [];
   groups.forEach((g, gi) => {
     g.tasks.forEach((t, ti) => {
@@ -1240,7 +1240,7 @@ function diffResourceTasks(resourceName, oldGroups, newGroups, getResourceFromLi
         if (t.resource !== resourceName) return;
         const key = `${g.address}||${t.baseName}`;
         const startStr = t.start instanceof Date ? t.start.toISOString().slice(0, 10) : (typeof t.start === "string" ? t.start.slice(0, 10) : "");
-        list.push({ key, address: groupName(g), task: t.baseName, start: startStr, dur: t.dur, gi, ti });
+        list.push({ key, address: groupName(g), task: t.baseName, start: startStr, dur: t.dur, gi, ti, rawStart: t.start instanceof Date ? t.start : (t.start ? new Date(t.start) : null) });
       });
     });
     return list;
@@ -1256,17 +1256,40 @@ function diffResourceTasks(resourceName, oldGroups, newGroups, getResourceFromLi
 
   const changes = [];
 
+  // Display helpers: current line number (#), report-style start/end, compact old range
+  const res = getResourceFromList ? getResourceFromList(resourceName) : null;
+  const fmtMD = (dt) => `${dt.getMonth() + 1}/${String(dt.getDate()).padStart(2, "0")}`;
+  const endOf = (t) => {
+    if (!t.rawStart) return null;
+    if (res && res.milestone) return t.rawStart;
+    const span = res ? calendarSpan(t.rawStart, t.dur, res.workDays, res.holidays) : t.dur;
+    return addD(t.rawStart, Math.max(span - 1, 0));
+  };
+  const mdRange = (t) => {
+    if (!t.rawStart) return "";
+    const e = endOf(t);
+    return e && dateKey(e) !== dateKey(t.rawStart) ? `${fmtMD(t.rawStart)}-${fmtMD(e)}` : fmtMD(t.rawStart);
+  };
+  const withDisplay = (t, hasCurrentNum) => {
+    const e = endOf(t);
+    return {
+      num: hasCurrentNum ? `${t.gi + 1}.${t.ti + 1}` : "\u2013",
+      startDisp: t.rawStart ? fmtReportDate(t.rawStart) : "",
+      endDisp: e ? fmtReportDate(e) : "",
+    };
+  };
+
   // Added: in new but not in old
   newTasks.forEach(t => {
     if (!oldMap[t.key]) {
-      changes.push({ ...t, change: "added" });
+      changes.push({ ...t, ...withDisplay(t, true), change: "added" });
     }
   });
 
-  // Deleted: in old but not in new
+  // Deleted: in old but not in new (shows the dates it had; no current line number)
   oldTasks.forEach(t => {
     if (!newMap[t.key]) {
-      changes.push({ ...t, change: "deleted" });
+      changes.push({ ...t, ...withDisplay(t, false), change: "deleted" });
     }
   });
 
@@ -1275,7 +1298,7 @@ function diffResourceTasks(resourceName, oldGroups, newGroups, getResourceFromLi
     const ot = oldMap[nt.key];
     if (!ot) return;
     if (ot.start !== nt.start || ot.dur !== nt.dur) {
-      changes.push({ ...nt, change: "changed", changeDetails: "Dates changed" });
+      changes.push({ ...nt, ...withDisplay(nt, true), change: "changed", changeDetails: `Dates changed from ${mdRange(ot)}` });
     }
   });
 
@@ -1296,7 +1319,7 @@ function diffResourceTasks(resourceName, oldGroups, newGroups, getResourceFromLi
     paired.add(a.key);
     paired.add(match.key);
     const details = [`Renamed from "${match.task}"`];
-    if (match.start !== a.start || match.dur !== a.dur) details.push("Dates changed");
+    if (match.start !== a.start || match.dur !== a.dur) details.push(`Dates changed from ${mdRange(match)}`);
     renames.push({ ...a, change: "renamed", changeDetails: details.join(", ") });
   });
   if (renames.length > 0) {
@@ -1404,11 +1427,12 @@ function ReportDialog({ groups, resources, getResource, saveVersion, versionList
       changesHTML = `
 <h3 style="font-size:12px;font-weight:700;color:#333;margin:20px 0 6px;">Changes since ${escapeHtml(compareTs)} <span style="font-size:10px;font-weight:400;font-style:italic;color:#888">${escapeHtml(compareInfo.name)}</span></h3>
 <table>
-  <thead><tr><th>Address</th><th>Task</th><th style="width:100%">Notes</th></tr></thead>
+  <thead><tr><th>#</th><th>Address</th><th>Task</th><th>Start</th><th>End</th><th style="width:100%">Notes</th></tr></thead>
   <tbody>${changes.map((c, i) => {
     const pillText = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
     const pill = `<span style="${pillStyle(c.change)}">${escapeHtml(pillText)}</span>`;
-    return `<tr style="background:${i % 2 ? "#f9f9f9" : "transparent"}"><td style="white-space:nowrap;padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px">${escapeHtml(c.address)}</td><td style="white-space:nowrap;padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px">${escapeHtml(c.task)}</td><td style="padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px;width:100%">${pill}</td></tr>`;
+    const cell = (v) => `<td style="white-space:nowrap;padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px">${escapeHtml(v || "")}</td>`;
+    return `<tr style="background:${i % 2 ? "#f9f9f9" : "transparent"}">${cell(c.num)}${cell(c.address)}${cell(c.task)}${cell(c.startDisp)}${cell(c.endDisp)}<td style="padding:4px 8px;border-bottom:1px solid #ddd;font-size:11px;width:100%">${pill}</td></tr>`;
   }).join("")}</tbody>
 </table>`;
     }
@@ -1495,9 +1519,8 @@ ${changesHTML}`;
       header.eachCell(c => { c.border = { bottom: { style: "medium", color: { argb: "FF333333" } } }; });
 
       const data = gatherResourceReport(v.name, groups, getResource);
-      data.forEach((r, i) => {
+      data.forEach((r) => {
         const row = ws.addRow([r.taskNum, r.address, r.task, r.start, r.end, ""]);
-        if (i % 2 === 1) row.eachCell({ includeEmpty: true }, c => { c.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF9F9F9" } }; });
         row.eachCell({ includeEmpty: true }, c => { c.border = { bottom: { style: "thin", color: { argb: "FFDDDDDD" } } }; });
       });
 
@@ -1507,12 +1530,12 @@ ${changesHTML}`;
         ws.addRow([]);
         const chTitle = ws.addRow([`Changes since ${new Date(compareInfo.timestamp).toLocaleString()}  ${compareInfo.name || ""}`]);
         chTitle.font = { bold: true, size: 11 };
-        const chHeader = ws.addRow(["", "Address", "Task", "", "", "Notes"]);
+        const chHeader = ws.addRow(["#", "Address", "Task", "Start", "End", "Notes"]);
         chHeader.font = { bold: true, size: 9, color: { argb: "FF666666" } };
         chHeader.eachCell(c => { c.border = { bottom: { style: "medium", color: { argb: "FF333333" } } }; });
         changes.forEach(c => {
           const text = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
-          const row = ws.addRow(["", c.address, c.task, "", "", text]);
+          const row = ws.addRow([c.num || "", c.address, c.task, c.startDisp || "", c.endDisp || "", text]);
           row.getCell(6).font = { color: { argb: pillFg[c.change] || "FF555555" }, bold: true, size: 9 };
           row.eachCell({ includeEmpty: true }, cell => { cell.border = { bottom: { style: "thin", color: { argb: "FFDDDDDD" } } }; });
         });
@@ -1652,8 +1675,11 @@ ${changesHTML}`;
                       <table style={s.table}>
                         <thead>
                           <tr>
+                            <th style={s.th}>#</th>
                             <th style={s.th}>Address</th>
                             <th style={s.th}>Task</th>
+                            <th style={s.th}>Start</th>
+                            <th style={s.th}>End</th>
                             <th style={s.th}>Notes</th>
                           </tr>
                         </thead>
@@ -1663,8 +1689,11 @@ ${changesHTML}`;
                             const pillText = (c.change === "changed" || c.change === "renamed") ? c.changeDetails : c.change === "added" ? "Task added" : "Task deleted";
                             return (
                               <tr key={i} style={{ background: i % 2 === 0 ? "transparent" : "#f9f9f9" }}>
+                                <td style={s.td}>{c.num || ""}</td>
                                 <td style={s.td}>{c.address}</td>
                                 <td style={s.td}>{c.task}</td>
+                                <td style={s.td}>{c.startDisp || ""}</td>
+                                <td style={s.td}>{c.endDisp || ""}</td>
                                 <td style={s.td}><span style={{ display: "inline-block", padding: "1px 6px", borderRadius: 8, fontSize: 9, fontWeight: 600, color: pc.fg, background: pc.bg }}>{pillText}</span></td>
                               </tr>
                             );
@@ -2728,7 +2757,7 @@ export default function TurnTamer() {
     }
   }, [findMatches, rows, groupSpans, dayW, rangeStart]);
 
-  // ── Jump view to today (initial load + clicking the today header cell) ──
+  // ── Jump view to today (Today button + clicking the today header cell) ──
   const jumpToToday = useCallback(() => {
     const today = new Date(); today.setHours(0, 0, 0, 0);
     const dayIdx = diffD(rangeStart, today);
@@ -2764,22 +2793,6 @@ export default function TurnTamer() {
       applyPane(ganttRef, rows, 0);
     }
   }, [rangeStart, totalDays, dayW, viewMode, rows, resourceRows, groupSpans, getResource]);
-
-  const didInitJumpRef = useRef(false);
-  useEffect(() => {
-    // Wait for real data (an early load can complete empty before auth resolves),
-    // then retry briefly until the chart container is actually laid out.
-    if (!storageLoaded || didInitJumpRef.current || groups.length === 0) return;
-    didInitJumpRef.current = true;
-    let tries = 0;
-    let timer = null;
-    const attempt = () => {
-      if (ganttRef.current && ganttRef.current.clientWidth > 0) { jumpToToday(); return; }
-      if (tries++ < 10) timer = setTimeout(attempt, 100);
-    };
-    timer = setTimeout(attempt, 50);
-    return () => { if (timer) clearTimeout(timer); };
-  }, [storageLoaded, groups, jumpToToday]);
 
   // ── Drag ──
   const lastDragValRef = useRef(null); // tracks last applied drag value to skip redundant updates
@@ -3298,6 +3311,7 @@ export default function TurnTamer() {
           }}>Save Version</button>
         )}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
+          <button onClick={jumpToToday} style={{ padding: "4px 12px", fontSize: 11, fontWeight: 500, border: "1px solid #ccc", borderRadius: 4, background: "#fff", cursor: "pointer", color: "#555" }}>Today</button>
           <div style={{ display: "flex", borderRadius: 4, overflow: "hidden", border: "1px solid #ccc", background: "#fff" }}>
             <button onClick={expandAll} style={{ padding: "4px 10px", fontSize: 11, fontWeight: 500, border: "none", borderRight: "1px solid #e8e8e8", background: "transparent", cursor: "pointer", color: "#555" }}>▼ Expand all</button>
             <button onClick={collapseAll} style={{ padding: "4px 10px", fontSize: 11, fontWeight: 500, border: "none", background: "transparent", cursor: "pointer", color: "#555" }}>▶ Collapse all</button>
